@@ -1052,16 +1052,29 @@ class IDLMBlockN(DllmAlgorithm):
         # Batched gather of saved logits (indices already uploaded above).
         _saved_logits = {}
         _saved_argmax = {}  # bid -> argmax token (greedy shortcut)
-        if _idx_t is not None:
-            if self.temperature <= 0:
-                # Greedy shortcut: just compute argmax, skip expensive clone
-                _all_argmax = full_logits[_idx_t].argmax(dim=-1).tolist()
-                for k, bid in enumerate(_logit_save_bids):
-                    _saved_argmax[bid] = _all_argmax[k]
-            else:
-                _all_saved = full_logits[_idx_t].detach().clone()
-                for k, bid in enumerate(_logit_save_bids):
-                    _saved_logits[bid] = _all_saved[k]
+        if decode_bids and self.temperature <= 0:
+            # Greedy fold: the argmax at _idx_t (= base + acc_steps) equals a
+            # value already contained in _mega_cpu — no second H2D+tolist
+            # needed. Both the fused-greedy (not fast_verify) path and the
+            # fast_verify+greedy path write argmax into all_corr_tokens_gpu
+            # (at verify positions) and argmax into all_sample_ids_gpu (at
+            # sample positions). So:
+            #   * rejected bid at si → argmax at (base+si) = corrected[bid]
+            #   * accepted V or cold  → argmax at first sample slot for bid
+            #                            = sampled_results[bid][0]
+            # This eliminates the second blocking tolist sync (iter-6 trace:
+            # top CPU bubble at greedy bs=1). Verified algebraically for
+            # both V-reject/V-accept/C cases against _mega_cpu layout.
+            for bid in decode_bids:
+                if bid in reject_at:
+                    _saved_argmax[bid] = corrected[bid]
+                else:
+                    _saved_argmax[bid] = sampled_results[bid][0]
+        elif _idx_t is not None:
+            # Non-greedy: next verify step needs full logits tensor on GPU.
+            _all_saved = full_logits[_idx_t].detach().clone()
+            for k, bid in enumerate(_logit_save_bids):
+                _saved_logits[bid] = _all_saved[k]
 
         for bid in range(batch_size):
             rpx = req_pool_indices_cpu[bid]
