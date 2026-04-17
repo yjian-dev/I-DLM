@@ -862,20 +862,41 @@ class IDLMBlockN(DllmAlgorithm):
         #   verify + all accepted : len(old_specs[bid]) (state kept through pending+specs)
         #   cold start            : 0 (state kept only through pos 0 = t0)
         # Ordering follows decode_bids, matching mamba_cache_indices' decode slice.
+        #
+        # Also compute the logit-save index per decode bid here so we can
+        # fold acc_steps_list + _logit_save_indices into a single H2D upload
+        # (saves one torch.tensor(...) dispatch + one memcpy per forward).
+        acc_steps_t = None
+        _idx_t = None
+        _logit_save_bids = []
         if decode_bids:
             acc_steps_list = []
+            _logit_save_indices = []
             for bid in decode_bids:
+                base = base_offsets[bid]
                 if bid in reject_at:
-                    acc_steps_list.append(reject_at[bid])
+                    si = reject_at[bid]
+                    acc_steps_list.append(si)
+                    _logit_save_indices.append(base + si)
                 elif case_types[bid] == 'V':
-                    acc_steps_list.append(len(old_specs[bid]))
+                    nspec = len(old_specs[bid])
+                    acc_steps_list.append(nspec)
+                    _logit_save_indices.append(base + nspec)
                 else:
                     acc_steps_list.append(0)
+                    _logit_save_indices.append(base)
+                _logit_save_bids.append(bid)
+
+            n_acc = len(acc_steps_list)
+            _packed_idx = torch.tensor(
+                acc_steps_list + _logit_save_indices,
+                dtype=torch.long, device=device,
+            )
+            acc_steps_t = _packed_idx[:n_acc]
+            _idx_t = _packed_idx[n_acc:]
+
             attn_backend = model_runner.attn_backend
             if hasattr(attn_backend, 'update_mamba_state_after_mtp_verify'):
-                acc_steps_t = torch.tensor(
-                    acc_steps_list, dtype=torch.int32, device=device
-                )
                 attn_backend.update_mamba_state_after_mtp_verify(
                     accepted_steps=acc_steps_t,
                     mamba_track_indices=None,
@@ -921,23 +942,10 @@ class IDLMBlockN(DllmAlgorithm):
         next_token_ids_list = []
         kv_offset = 0
 
-        # Batched gather of logits to save for decode requests
-        _logit_save_indices = []
-        _logit_save_bids = []
-        for bid in decode_bids:
-            base = base_offsets[bid]
-            if bid in reject_at:
-                _logit_save_indices.append(base + reject_at[bid])
-            elif case_types[bid] == 'V':
-                _logit_save_indices.append(base + len(old_specs[bid]))
-            else:
-                _logit_save_indices.append(base)
-            _logit_save_bids.append(bid)
-
+        # Batched gather of saved logits (indices already uploaded above).
         _saved_logits = {}
         _saved_argmax = {}  # bid -> argmax token (greedy shortcut)
-        if _logit_save_indices:
-            _idx_t = torch.tensor(_logit_save_indices, dtype=torch.long, device=device)
+        if _idx_t is not None:
             if self.temperature <= 0:
                 # Greedy shortcut: just compute argmax, skip expensive clone
                 _all_argmax = full_logits[_idx_t].argmax(dim=-1).tolist()
