@@ -2887,6 +2887,33 @@ class ServerArgs:
             )
             self.enable_mixed_chunk = False
 
+        # DLLM on hybrid (Mamba2 + full-attn) models needs per-step intermediate
+        # SSM / conv buffers so the linear-attention state can be rolled back to
+        # the last accepted position after each block forward. The mamba pool
+        # only allocates SpeculativeState when speculative_num_draft_tokens is
+        # set, so synthesize a value equal to the DLLM block_size here. The
+        # spec_algorithm stays NONE, so eagle/ngram-specific code paths remain
+        # disabled; only the mamba cache allocation and the target_verify
+        # intermediate-state code paths key off this field.
+        if self.speculative_num_draft_tokens is None:
+            try:
+                from sglang.srt.dllm.config import DllmConfig
+
+                _dllm_cfg = DllmConfig.from_server_args(self)
+            except Exception as exc:  # pragma: no cover - best effort
+                logger.warning(
+                    "Failed to peek DLLM block_size for mamba spec buffer sizing: %s",
+                    exc,
+                )
+                _dllm_cfg = None
+            if _dllm_cfg is not None:
+                self.speculative_num_draft_tokens = _dllm_cfg.block_size
+                logger.info(
+                    "DLLM: set speculative_num_draft_tokens=%d to enable mamba "
+                    "intermediate state buffers for state rollback.",
+                    _dllm_cfg.block_size,
+                )
+
     def _handle_other_validations(self):
         # Handle model inference tensor dump.
         if self.debug_tensor_dump_output_folder is not None:

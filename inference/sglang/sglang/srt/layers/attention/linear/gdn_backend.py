@@ -48,6 +48,37 @@ elif is_cpu():
     fused_gdn_gating = torch.ops.sgl_kernel.fused_gdn_gating_cpu
 
 
+def _is_dllm_block_decode(
+    forward_batch: ForwardBatch, dllm_block_size: int
+) -> Tuple[bool, int]:
+    """Return (True, block_size) for DLLM_EXTEND forwards where every
+    request's extend_seq_lens equals the DLLM block_size.
+
+    DLLM block decode uses the per-request layout
+        [pending, spec_0, ..., spec_{N-1}, MASK, ..., MASK]
+    of length block_size. The algorithm layer needs to rewind the GDN
+    recurrent state to the last accepted position after verify; this is
+    equivalent to what MTP target_verify already does, so we piggy-back on
+    that path.
+
+    Returns (False, 0) for:
+    - non-DLLM forwards
+    - DLLM prefill or any request whose extend length != block_size
+    - mixed prefill+decode DLLM batches
+      TODO(dllm): support intermediate-state save for mixed batches.
+    """
+    if dllm_block_size <= 0:
+        return False, 0
+    if not forward_batch.forward_mode.is_dllm_extend():
+        return False, 0
+    extend_lens = forward_batch.extend_seq_lens_cpu
+    if extend_lens is None or len(extend_lens) == 0:
+        return False, 0
+    if all(int(L) == dllm_block_size for L in extend_lens):
+        return True, dllm_block_size
+    return False, 0
+
+
 class GDNKernelDispatcher:
     """Dispatches GDN kernel calls to the appropriate backend per mode."""
 
@@ -186,6 +217,16 @@ class GDNAttnBackend(MambaAttnBackendBase):
         prefill_backend = get_linear_attn_prefill_backend()
         self.kernel_dispatcher = GDNKernelDispatcher(decode_backend, prefill_backend)
 
+        # Cache DLLM config so forward_extend can detect block-decode forwards
+        # and drive the existing target_verify intermediate-state machinery.
+        from sglang.srt.dllm.config import DllmConfig
+
+        try:
+            self.dllm_config = DllmConfig.from_server_args(model_runner.server_args)
+        except Exception:
+            self.dllm_config = None
+        self.is_dllm_model = self.dllm_config is not None
+
     def forward_decode(
         self,
         layer: RadixLinearAttention,
@@ -254,6 +295,24 @@ class GDNAttnBackend(MambaAttnBackendBase):
         seq_len = mixed_qkv.shape[0]
 
         is_target_verify = forward_batch.forward_mode.is_target_verify()
+        # DLLM block-decode shortcut: when the forward is DLLM_EXTEND with a
+        # pure block layout (every request has extend_seq_lens == block_size),
+        # save per-position intermediate SSM/conv windows so a later scatter
+        # can rewind the recurrent state to the last accepted position. This
+        # re-uses the existing MTP target_verify machinery — the kernels don't
+        # care whether the block came from MTP or DLLM.
+        _dllm_block_size_cfg = (
+            self.dllm_config.block_size if self.dllm_config is not None else 0
+        )
+        is_dllm_block_verify, dllm_block_size = _is_dllm_block_decode(
+            forward_batch, _dllm_block_size_cfg
+        )
+        save_intermediate = is_target_verify or is_dllm_block_verify
+        draft_token_num = (
+            forward_batch.spec_info.draft_token_num
+            if is_target_verify
+            else dllm_block_size
+        )
         forward_metadata = self.forward_metadata
 
         query_start_loc = forward_metadata.query_start_loc
@@ -265,14 +324,18 @@ class GDNAttnBackend(MambaAttnBackendBase):
         mamba_cache_params = self.req_to_token_pool.mamba2_layer_cache(layer.layer_id)
         conv_states = mamba_cache_params.conv[0]
         ssm_states = mamba_cache_params.temporal
-        if is_target_verify:
-            assert isinstance(mamba_cache_params, MambaPool.SpeculativeState)
+        if save_intermediate:
+            assert isinstance(mamba_cache_params, MambaPool.SpeculativeState), (
+                "DLLM / target_verify path requires the mamba SpeculativeState "
+                "pool (intermediate_ssm / intermediate_conv_window). Ensure "
+                "speculative_num_draft_tokens >= dllm block_size is set."
+            )
             intermediate_state_cache = mamba_cache_params.intermediate_ssm
             intermediate_conv_window_cache = (
                 mamba_cache_params.intermediate_conv_window[0]
             )
             has_initial_states = torch.ones(
-                seq_len // forward_batch.spec_info.draft_token_num,
+                seq_len // draft_token_num,
                 dtype=torch.bool,
                 device=forward_batch.input_ids.device,
             )
@@ -282,9 +345,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
         else:
             has_initial_states = forward_batch.extend_prefix_lens > 0
 
-        if is_target_verify:
-            batch_size = seq_len // forward_batch.spec_info.draft_token_num
-            draft_token_num = forward_batch.spec_info.draft_token_num
+        if save_intermediate:
+            batch_size = seq_len // draft_token_num
             mixed_qkv_reshaped = mixed_qkv.view(
                 batch_size, draft_token_num, -1
             ).transpose(1, 2)
@@ -340,7 +402,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
         g, beta = fused_gdn_gating(layer.A_log, a, b, layer.dt_bias)
 
-        if is_target_verify:
+        if save_intermediate:
             core_attn_out = self.kernel_dispatcher.target_verify(
                 q=query,
                 k=key,
@@ -352,7 +414,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 query_start_loc=query_start_loc,
                 intermediate_states_buffer=intermediate_state_cache,
                 intermediate_state_indices=intermediate_state_indices,
-                cache_steps=forward_batch.spec_info.draft_token_num,
+                cache_steps=draft_token_num,
                 retrieve_parent_token=retrieve_parent_token,
             )
         else:
