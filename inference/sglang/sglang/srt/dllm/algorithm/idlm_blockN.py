@@ -879,7 +879,9 @@ class IDLMBlockN(DllmAlgorithm):
             if self._timing_enabled:
                 _t_vs_after_sample = time.perf_counter()
 
-        # --- Single GPU→CPU sync: pack everything ---
+        # --- Pack for single GPU→CPU sync (defer .tolist() until after
+        # we've launched the scatter + saved-logits gather early, so those
+        # GPU kernels overlap with this D2H copy instead of waiting for it).
         gpu_parts = []
         verify_len = 0
         if all_accepted_gpu is not None:
@@ -891,8 +893,63 @@ class IDLMBlockN(DllmAlgorithm):
             sample_len = all_sample_ids_gpu.shape[0]
             gpu_parts.append(all_sample_ids_gpu)
 
-        if gpu_parts:
-            _mega_packed = torch.cat(gpu_parts)
+        _mega_packed = torch.cat(gpu_parts) if gpu_parts else None
+
+        # ── Early DeltaNet scatter + saved-logits gather (GPU-only path) ──
+        # When the iter-9 GPU-side acc_steps path is active (n_dec >= 8,
+        # nv > 0), acc_steps_t / _idx_t are fully computable from
+        # `all_accepted_gpu` + `dec_base_t` + `dec_vbid_map_t`, all of which
+        # are already on GPU. Launch the state-scatter kernel and (for the
+        # non-greedy path) the `full_logits[_idx_t].clone()` gather BEFORE
+        # the blocking `.tolist()` below so they run concurrently with the
+        # verify-results D2H copy. This closes the GPU-idle bubble between
+        # verify and scatter at mid/high batch without touching small-batch
+        # (n_dec < 8) semantics — those still need CPU-side `reject_at` to
+        # build the CPU acc_steps list, so the scatter for small batches is
+        # issued after the sync as before.
+        acc_steps_t = None
+        _idx_t = None
+        _logit_save_bids: List[int] = []
+        _all_saved_early = None
+        _scatter_early = False
+        if (
+            decode_bids
+            and n_dec >= 8
+            and nv > 0
+            and all_accepted_gpu is not None
+        ):
+            acc_counts_v_gpu = (
+                all_accepted_gpu.view(nv, vns)
+                .to(torch.int64).cumprod(dim=1).sum(dim=1)
+            )
+            is_v_gpu = dec_vbid_map_t >= 0
+            safe_idx = dec_vbid_map_t.clamp(min=0)
+            acc_steps_decode_gpu = torch.where(
+                is_v_gpu,
+                acc_counts_v_gpu[safe_idx],
+                torch.zeros_like(dec_vbid_map_t),
+            )
+            _idx_t = dec_base_t + acc_steps_decode_gpu
+            acc_steps_t = acc_steps_decode_gpu.to(torch.int32)
+            _logit_save_bids = list(decode_bids)
+            _scatter_early = True
+
+            attn_backend = model_runner.attn_backend
+            if hasattr(attn_backend, 'update_mamba_state_after_mtp_verify'):
+                attn_backend.update_mamba_state_after_mtp_verify(
+                    accepted_steps=acc_steps_t,
+                    mamba_track_indices=None,
+                    mamba_steps_to_track=None,
+                    model=model_runner.model,
+                )
+
+            # Non-greedy path needs full_logits at _idx_t on GPU for the next
+            # verify round; pre-issue the gather + clone so it overlaps too.
+            if self.temperature > 0:
+                _all_saved_early = full_logits[_idx_t].detach().clone()
+
+        # --- Now sync: verify-D2H overlaps with the early scatter above ---
+        if _mega_packed is not None:
             _mega_cpu = _mega_packed.tolist()
         else:
             _mega_cpu = []
@@ -956,50 +1013,30 @@ class IDLMBlockN(DllmAlgorithm):
         # Also compute the logit-save index per decode bid here so we can
         # fold acc_steps_list + _logit_save_indices into a single H2D upload
         # (saves one torch.tensor(...) dispatch + one memcpy per forward).
-        acc_steps_t = None
-        _idx_t = None
-        _logit_save_bids = []
-        if decode_bids:
-            # iter-10: gate the iter-9 GPU-side acc_steps/save_idx path to
-            # n_dec >= 8. At small batch the extra GPU kernels (cumprod+sum+
-            # where+clamp+cast, ~6 launches) cost more CPU-dispatch than the
-            # single H2D they replace; at n_dec >= 8 the H2D saving dominates
-            # (iter-9 data: +5-6 pp job_tps at bs=16/32). For n_dec < 8 fall
-            # back to the iter-8 CPU scan and upload via the pinned ring.
-            if n_dec >= 8 and nv > 0 and all_accepted_gpu is not None:
-                acc_counts_v_gpu = (
-                    all_accepted_gpu.view(nv, vns)
-                    .to(torch.int64).cumprod(dim=1).sum(dim=1)
-                )
-                is_v_gpu = dec_vbid_map_t >= 0
-                safe_idx = dec_vbid_map_t.clamp(min=0)
-                acc_steps_decode_gpu = torch.where(
-                    is_v_gpu,
-                    acc_counts_v_gpu[safe_idx],
-                    torch.zeros_like(dec_vbid_map_t),
-                )
-                _idx_t = dec_base_t + acc_steps_decode_gpu
-                acc_steps_t = acc_steps_decode_gpu.to(torch.int32)
-            else:
-                acc_steps_list = [0] * n_dec
-                _logit_save_list = [0] * n_dec
-                for k, bid in enumerate(decode_bids):
-                    base = dec_base_offsets_list[k]
-                    if bid in reject_at:
-                        si = reject_at[bid]
-                        acc_steps_list[k] = si
-                        _logit_save_list[k] = base + si
-                    elif case_types[bid] == 'V':
-                        nspec = len(old_specs[bid])
-                        acc_steps_list[k] = nspec
-                        _logit_save_list[k] = base + nspec
-                    else:  # cold
-                        _logit_save_list[k] = base
-                _packed_idx = self._upload_int_list(
-                    acc_steps_list + _logit_save_list, device
-                )
-                acc_steps_t = _packed_idx[:n_dec].to(torch.int32)
-                _idx_t = _packed_idx[n_dec:]
+        # Small-batch (n_dec < 8) path: the CPU acc_steps build depends on
+        # `reject_at` from the sync above, so the scatter can't be launched
+        # early. The GPU-side path (n_dec >= 8) was already handled before
+        # the tolist sync — skip this block in that case.
+        if decode_bids and not _scatter_early:
+            acc_steps_list = [0] * n_dec
+            _logit_save_list = [0] * n_dec
+            for k, bid in enumerate(decode_bids):
+                base = dec_base_offsets_list[k]
+                if bid in reject_at:
+                    si = reject_at[bid]
+                    acc_steps_list[k] = si
+                    _logit_save_list[k] = base + si
+                elif case_types[bid] == 'V':
+                    nspec = len(old_specs[bid])
+                    acc_steps_list[k] = nspec
+                    _logit_save_list[k] = base + nspec
+                else:  # cold
+                    _logit_save_list[k] = base
+            _packed_idx = self._upload_int_list(
+                acc_steps_list + _logit_save_list, device
+            )
+            acc_steps_t = _packed_idx[:n_dec].to(torch.int32)
+            _idx_t = _packed_idx[n_dec:]
             _logit_save_bids = list(decode_bids)
 
             attn_backend = model_runner.attn_backend
@@ -1072,7 +1109,13 @@ class IDLMBlockN(DllmAlgorithm):
                     _saved_argmax[bid] = sampled_results[bid][0]
         elif _idx_t is not None:
             # Non-greedy: next verify step needs full logits tensor on GPU.
-            _all_saved = full_logits[_idx_t].detach().clone()
+            # Reuse the early-issued gather when the scatter ran pre-sync;
+            # it was launched to overlap the _mega_packed.tolist() D2H.
+            _all_saved = (
+                _all_saved_early
+                if _all_saved_early is not None
+                else full_logits[_idx_t].detach().clone()
+            )
             for k, bid in enumerate(_logit_save_bids):
                 _saved_logits[bid] = _all_saved[k]
 
