@@ -553,13 +553,87 @@ class IDLMBlockN(DllmAlgorithm):
                 p1_values.append(tok)
                 t0_tokens[bid] = tok
 
-        # Flush all phase-1 input_ids writes as ONE scatter: one packed H2D
-        # upload (offsets || values) + one index_put_ dispatch.
-        if p1_offsets:
-            n_p1 = len(p1_offsets)
-            _p1_packed = self._upload_int_list(p1_offsets + p1_values, device)
-            p1_offs_t = _p1_packed[:n_p1]
-            p1_vals_t = _p1_packed[n_p1:]
+        # ── Pre-compute Phase-3 index lists up-front and fuse all H2D
+        #    uploads needed before the forward into ONE pinned buffer + one
+        #    async memcpy. Saves 2–3 H2D kernel launches per decode forward
+        #    (was: p1_packed, prefill_idx, _packed_all — now one big upload).
+        decode_bids = [bid for bid in range(batch_size) if not is_prefill[bid]]
+        prefill_bids = [bid for bid in range(batch_size) if is_prefill[bid]]
+        verify_bids = [bid for bid in decode_bids if case_types[bid] == 'V']
+        cold_bids = [bid for bid in decode_bids if case_types[bid] == 'C']
+        gs = 1 + num_masks
+        vns = self.verify_num_specs
+
+        prefill_logit_indices: List[int] = []
+        if prefill_bids:
+            for bid in prefill_bids:
+                prefill_logit_indices.append(
+                    base_offsets[bid] + extend_lens_cpu[bid] - 1
+                )
+
+        all_gather_idx: List[int] = []
+        all_spec_vals: List[int] = []
+        if self.use_spec_verify and verify_bids:
+            for bid in verify_bids:
+                base = base_offsets[bid]
+                for si in range(vns):
+                    all_gather_idx.append(base + si)
+                    all_spec_vals.append(old_specs[bid][si])
+
+        sample_logit_indices: List[int] = []
+        sample_bid_roles: List[int] = []
+        for bid in verify_bids:
+            n_specs = len(old_specs[bid])
+            clean_idx = base_offsets[bid] + n_specs
+            for j in range(gs):
+                sample_logit_indices.append(clean_idx + j)
+            sample_bid_roles.append(bid)
+        for bid in cold_bids:
+            base = base_offsets[bid]
+            for j in range(gs):
+                sample_logit_indices.append(base + j)
+            sample_bid_roles.append(bid)
+
+        n_p1 = len(p1_offsets)
+        n_prefill = len(prefill_logit_indices)
+        n_gather = len(all_gather_idx)
+        n_sample = len(sample_logit_indices)
+        n_spec = len(all_spec_vals)
+
+        p1_offs_t = p1_vals_t = None
+        prefill_idx_t = _gather_t = _sample_t = _spec_t = None
+        _total = 2 * n_p1 + n_prefill + n_gather + n_sample + n_spec
+        if _total > 0:
+            _big_list = (
+                p1_offsets + p1_values
+                + prefill_logit_indices
+                + all_gather_idx + sample_logit_indices + all_spec_vals
+            )
+            _big_packed = self._upload_int_list(_big_list, device)
+            _off = 0
+            if n_p1 > 0:
+                p1_offs_t = _big_packed[_off:_off + n_p1]; _off += n_p1
+                p1_vals_t = _big_packed[_off:_off + n_p1]; _off += n_p1
+            if n_prefill > 0:
+                prefill_idx_t = _big_packed[_off:_off + n_prefill]
+                _off += n_prefill
+            _gather_start = _off
+            if n_gather > 0:
+                _gather_t = _big_packed[_off:_off + n_gather]
+                _off += n_gather
+            if n_sample > 0:
+                _sample_t = _big_packed[_off:_off + n_sample]
+                _off += n_sample
+            if n_spec > 0:
+                _spec_t = _big_packed[_off:_off + n_spec]
+                _off += n_spec
+            # Contiguous [gather | sample] slice for the greedy fused path.
+            _gather_sample_t = _big_packed[_gather_start:_gather_start + n_gather + n_sample]
+        else:
+            _gather_sample_t = None
+
+        # Phase-1 scatter (input_ids) — one index_put_ dispatch.
+        if p1_offs_t is not None:
             forward_batch.input_ids.index_put_((p1_offs_t,), p1_vals_t)
 
         if self._timing_enabled:
@@ -591,49 +665,20 @@ class IDLMBlockN(DllmAlgorithm):
         # seq_lens_cpu already computed above (combined tolist with req_pool_indices)
         req_to_token = model_runner.req_to_token_pool.req_to_token
 
-        # Separate decode bids from prefill bids
-        decode_bids = [bid for bid in range(batch_size) if not is_prefill[bid]]
-        prefill_bids = [bid for bid in range(batch_size) if is_prefill[bid]]
-
         # ── Handle inline prefill requests ─────────────────────────
-        # Save last logits for each prefill request (like pure prefill path)
+        # Save last logits for each prefill request (reuses the pre-uploaded
+        # prefill_idx_t from the fused Phase-1 H2D).
         if prefill_bids:
-            prefill_logit_indices = []
-            for bid in prefill_bids:
-                # Last token position in the ragged batch for this request
-                last_idx = base_offsets[bid] + extend_lens_cpu[bid] - 1
-                prefill_logit_indices.append(last_idx)
-            prefill_idx_t = self._upload_int_list(prefill_logit_indices, device)
             prefill_logits = full_logits[prefill_idx_t].detach().clone()
             for k, bid in enumerate(prefill_bids):
                 rpx = req_pool_indices_cpu[bid]
                 self._prev_last_logits[rpx] = prefill_logits[k]
 
         # ── Steps 1+2: Verify + sample (all GPU work, then single CPU sync) ──
-        verify_bids = [bid for bid in decode_bids if case_types[bid] == 'V']
-        cold_bids = [bid for bid in decode_bids if case_types[bid] == 'C']
-
         reject_at = {}       # bid -> rejected spec index
         corrected = {}       # bid -> corrected token id
         spec_corrections = {}  # bid -> list of corrected tokens per spec (output correction mode)
-        gs = 1 + num_masks
         nv = 0
-        vns = self.verify_num_specs
-
-        # Build speculative sampling indices for ALL verify + cold bids
-        sample_logit_indices = []
-        sample_bid_roles = []
-        for bid in verify_bids:
-            n_specs = len(old_specs[bid])
-            clean_idx = base_offsets[bid] + n_specs
-            for j in range(gs):
-                sample_logit_indices.append(clean_idx + j)
-            sample_bid_roles.append(bid)
-        for bid in cold_bids:
-            base = base_offsets[bid]
-            for j in range(gs):
-                sample_logit_indices.append(base + j)
-            sample_bid_roles.append(bid)
 
         # --- All GPU work: verify + correction + sample ---
         all_accepted_gpu = None
@@ -646,37 +691,12 @@ class IDLMBlockN(DllmAlgorithm):
         # ── Fused greedy path: single gather + argmax for verify+sample ──
         if self.temperature <= 0 and not self.fast_verify:
             nv = len(verify_bids) if (self.use_spec_verify and verify_bids) else 0
+            verify_count = n_gather  # nv * vns
+            all_spec_vals_t = _spec_t  # pre-uploaded slice (may be None)
 
-            # Build combined index list: [verify_indices... | sample_indices...]
-            all_gather_idx = []
-            all_spec_vals = []
-            if nv > 0:
-                for bid in verify_bids:
-                    base = base_offsets[bid]
-                    for si in range(vns):
-                        all_gather_idx.append(base + si)
-                        all_spec_vals.append(old_specs[bid][si])
-
-            verify_count = len(all_gather_idx)  # nv * vns
-            combined_indices = all_gather_idx + sample_logit_indices
-            idx_total = len(combined_indices)
-            spec_total = len(all_spec_vals)
-
-            if combined_indices:
-                # Single H2D upload via pinned CPU buffer: concat
-                # [combined_indices | all_spec_vals]. Pinned + non_blocking
-                # lets the host continue while the H2D runs on the stream.
-                if spec_total > 0:
-                    _packed = self._upload_int_list(
-                        combined_indices + all_spec_vals, device,
-                    )
-                    combined_t = _packed[:idx_total]
-                    all_spec_vals_t = _packed[idx_total:]
-                else:
-                    combined_t = self._upload_int_list(combined_indices, device)
-                    all_spec_vals_t = None
-
-                combined_logits = full_logits[combined_t]
+            if n_gather + n_sample > 0:
+                # Reuse the pre-uploaded [gather | sample] contiguous slice.
+                combined_logits = full_logits[_gather_sample_t]
                 combined_argmax = combined_logits.argmax(dim=-1)
 
                 # Split results
@@ -684,19 +704,17 @@ class IDLMBlockN(DllmAlgorithm):
                     all_corr_tokens_gpu = combined_argmax[:verify_count]
                     all_accepted_gpu = all_spec_vals_t == all_corr_tokens_gpu
 
-                if sample_logit_indices:
+                if n_sample > 0:
                     all_sample_ids_gpu = combined_argmax[verify_count:]
 
             if self._timing_enabled:
                 _t_vs_after_verify = time.perf_counter()
                 _t_vs_after_sample = time.perf_counter()
         else:
-            # ── Non-greedy path: verify + sample. Build all index lists
-            # up-front and fold them into a single pinned-buffer H2D upload
-            # ([gather_idx | sample_idx | spec_vals]). Sliced views drive
-            # the verify and sample gathers below.
-            all_gather_idx = []
-            all_spec_vals = []
+            # ── Non-greedy path: verify + sample. Index tensors were
+            # already uploaded in the fused Phase-1 H2D; slices (_gather_t,
+            # _sample_t, _spec_t) drive the gathers below. Draft-probs
+            # stay on GPU so they still need a Python-side stack.
             all_draft_prob_list = []
             _need_draft_probs = (
                 self.temperature > 0
@@ -704,30 +722,15 @@ class IDLMBlockN(DllmAlgorithm):
             )
             if self.use_spec_verify and verify_bids:
                 nv = len(verify_bids)
-                for bid in verify_bids:
-                    base = base_offsets[bid]
-                    for si in range(vns):
-                        all_gather_idx.append(base + si)
-                        all_spec_vals.append(old_specs[bid][si])
-                        if _need_draft_probs:
+                if _need_draft_probs:
+                    for bid in verify_bids:
+                        for si in range(vns):
                             all_draft_prob_list.append(old_draft_probs[bid][si])
 
-            _n_gather = len(all_gather_idx)
-            _n_sample = len(sample_logit_indices)
-            _n_spec = len(all_spec_vals)
-            if _n_gather + _n_sample + _n_spec > 0:
-                _packed_all = self._upload_int_list(
-                    all_gather_idx + sample_logit_indices + all_spec_vals,
-                    device,
-                )
-                _sample_t = _packed_all[_n_gather : _n_gather + _n_sample]
-            else:
-                _packed_all = None
-                _sample_t = None
+            all_spec_vals_t = _spec_t
 
-            if _n_gather > 0:
-                all_clean_logits = full_logits[_packed_all[:_n_gather]]
-                all_spec_vals_t = _packed_all[_n_gather + _n_sample:]
+            if n_gather > 0:
+                all_clean_logits = full_logits[_gather_t]
 
                 if self.fast_verify:
                     spec_logit_vals = all_clean_logits.gather(
