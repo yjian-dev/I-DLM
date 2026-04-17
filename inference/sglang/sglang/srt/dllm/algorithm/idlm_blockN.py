@@ -594,6 +594,20 @@ class IDLMBlockN(DllmAlgorithm):
                 sample_logit_indices.append(base + j)
             sample_bid_roles.append(bid)
 
+        # Pre-forward metadata for GPU-side acc_steps + save_idx computation
+        # (post-sync, after we know reject_at). Folding these into _big_list
+        # lets us skip the separate _packed_idx H2D that iter-4/iter-5 paid.
+        # dec_vbid_map[k]: index into acc_counts_v_gpu if verify bid, else -1.
+        # dec_base_offsets_list[k]: base_offsets[decode_bids[k]].
+        nv_pre = len(verify_bids) if self.use_spec_verify else 0
+        _vbid_pos = {bid: k for k, bid in enumerate(verify_bids)} if nv_pre > 0 else {}
+        dec_base_offsets_list: List[int] = [base_offsets[bid] for bid in decode_bids]
+        dec_vbid_map_list: List[int] = [
+            _vbid_pos.get(bid, -1) if case_types[bid] == 'V' else -1
+            for bid in decode_bids
+        ]
+        n_dec = len(decode_bids)
+
         n_p1 = len(p1_offsets)
         n_prefill = len(prefill_logit_indices)
         n_gather = len(all_gather_idx)
@@ -602,12 +616,16 @@ class IDLMBlockN(DllmAlgorithm):
 
         p1_offs_t = p1_vals_t = None
         prefill_idx_t = _gather_t = _sample_t = _spec_t = None
-        _total = 2 * n_p1 + n_prefill + n_gather + n_sample + n_spec
+        dec_base_t = dec_vbid_map_t = None
+        _total = (
+            2 * n_p1 + n_prefill + n_gather + n_sample + n_spec + 2 * n_dec
+        )
         if _total > 0:
             _big_list = (
                 p1_offsets + p1_values
                 + prefill_logit_indices
                 + all_gather_idx + sample_logit_indices + all_spec_vals
+                + dec_base_offsets_list + dec_vbid_map_list
             )
             _big_packed = self._upload_int_list(_big_list, device)
             _off = 0
@@ -627,6 +645,9 @@ class IDLMBlockN(DllmAlgorithm):
             if n_spec > 0:
                 _spec_t = _big_packed[_off:_off + n_spec]
                 _off += n_spec
+            if n_dec > 0:
+                dec_base_t = _big_packed[_off:_off + n_dec]; _off += n_dec
+                dec_vbid_map_t = _big_packed[_off:_off + n_dec]; _off += n_dec
             # Contiguous [gather | sample] slice for the greedy fused path.
             _gather_sample_t = _big_packed[_gather_start:_gather_start + n_gather + n_sample]
         else:
@@ -939,31 +960,31 @@ class IDLMBlockN(DllmAlgorithm):
         _idx_t = None
         _logit_save_bids = []
         if decode_bids:
-            acc_steps_list = []
-            _logit_save_indices = []
-            for bid in decode_bids:
-                base = base_offsets[bid]
-                if bid in reject_at:
-                    si = reject_at[bid]
-                    acc_steps_list.append(si)
-                    _logit_save_indices.append(base + si)
-                elif case_types[bid] == 'V':
-                    nspec = len(old_specs[bid])
-                    acc_steps_list.append(nspec)
-                    _logit_save_indices.append(base + nspec)
-                else:
-                    acc_steps_list.append(0)
-                    _logit_save_indices.append(base)
-                _logit_save_bids.append(bid)
-
-            n_acc = len(acc_steps_list)
-            # Pinned-buffer upload: [acc_steps | logit_save_indices] packed.
-            # One async H2D per forward for the post-sync scatter + logit save.
-            _packed_idx = self._upload_int_list(
-                acc_steps_list + _logit_save_indices, device,
-            )
-            acc_steps_t = _packed_idx[:n_acc]
-            _idx_t = _packed_idx[n_acc:]
+            # iter-9: compute acc_steps + save_idx on GPU from all_accepted_gpu.
+            # For verify bids: acc_steps = len of all-True prefix in its row of
+            # all_accepted_gpu.view(nv,vns) = cumprod(1).sum(1). For cold bids
+            # the value is 0. dec_vbid_map_t (pre-uploaded) maps each decode
+            # slot to its verify-row or -1. This removes the last post-sync
+            # H2D upload (acc_steps + _logit_save_indices) per forward.
+            if nv > 0 and all_accepted_gpu is not None:
+                acc_counts_v_gpu = (
+                    all_accepted_gpu.view(nv, vns)
+                    .to(torch.int64).cumprod(dim=1).sum(dim=1)
+                )
+                is_v_gpu = dec_vbid_map_t >= 0
+                safe_idx = dec_vbid_map_t.clamp(min=0)
+                acc_steps_decode_gpu = torch.where(
+                    is_v_gpu,
+                    acc_counts_v_gpu[safe_idx],
+                    torch.zeros_like(dec_vbid_map_t),
+                )
+            else:
+                acc_steps_decode_gpu = torch.zeros(
+                    n_dec, dtype=torch.int64, device=device,
+                )
+            _idx_t = dec_base_t + acc_steps_decode_gpu
+            acc_steps_t = acc_steps_decode_gpu.to(torch.int32)
+            _logit_save_bids = list(decode_bids)
 
             attn_backend = model_runner.attn_backend
             if hasattr(attn_backend, 'update_mamba_state_after_mtp_verify'):
