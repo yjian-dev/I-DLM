@@ -995,7 +995,20 @@ class IDLMBlockN(DllmAlgorithm):
             _scatter_early = True
 
             attn_backend = model_runner.attn_backend
-            if hasattr(attn_backend, 'update_mamba_state_after_mtp_verify'):
+            # Skip scatter in mixed prefill+decode batches: GDNAttnBackend's
+            # `_is_dllm_block_decode` requires ALL requests to have
+            # extend_seq_lens == block_size, else save_intermediate=False and
+            # the intermediate_ssm/conv caches keep stale data from prior
+            # forwards. Reading those would write garbage into ssm/conv
+            # states of other requests, silently corrupting output
+            # (manifested as 82% ARC-C accuracy at 64-conc vs 93% at 1-conc).
+            # Decode state advances correctly without scatter when no masks
+            # were added this step — but since mixed batches skip
+            # save_intermediate anyway, intermediate_ssm was never populated.
+            if (
+                hasattr(attn_backend, 'update_mamba_state_after_mtp_verify')
+                and not prefill_bids
+            ):
                 attn_backend.update_mamba_state_after_mtp_verify(
                     accepted_steps=acc_steps_t,
                     mamba_track_indices=None,
@@ -1108,7 +1121,20 @@ class IDLMBlockN(DllmAlgorithm):
             _logit_save_bids = list(decode_bids)
 
             attn_backend = model_runner.attn_backend
-            if hasattr(attn_backend, 'update_mamba_state_after_mtp_verify'):
+            # Skip scatter in mixed prefill+decode batches: GDNAttnBackend's
+            # `_is_dllm_block_decode` requires ALL requests to have
+            # extend_seq_lens == block_size, else save_intermediate=False and
+            # the intermediate_ssm/conv caches keep stale data from prior
+            # forwards. Reading those would write garbage into ssm/conv
+            # states of other requests, silently corrupting output
+            # (manifested as 82% ARC-C accuracy at 64-conc vs 93% at 1-conc).
+            # Decode state advances correctly without scatter when no masks
+            # were added this step — but since mixed batches skip
+            # save_intermediate anyway, intermediate_ssm was never populated.
+            if (
+                hasattr(attn_backend, 'update_mamba_state_after_mtp_verify')
+                and not prefill_bids
+            ):
                 attn_backend.update_mamba_state_after_mtp_verify(
                     accepted_steps=acc_steps_t,
                     mamba_track_indices=None,
