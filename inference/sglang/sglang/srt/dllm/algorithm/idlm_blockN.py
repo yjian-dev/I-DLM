@@ -188,6 +188,14 @@ class IDLMBlockN(DllmAlgorithm):
         self.output_correction: bool = config.algorithm_config.get(
             "output_correction", False
         )
+        # Force argmax for clean/spec token selection while keeping the
+        # probabilistic (p/q-ratio) verify. Matches the reference
+        # generate_hybrid.py behaviour: greedy select + probabilistic verify.
+        # Only takes effect when temperature > 0 (i.e. the probabilistic
+        # verify path is active).
+        self.greedy_select: bool = config.algorithm_config.get(
+            "greedy_select", False
+        )
 
         # Per-request state (keyed by req_pool_idx)
         self._prev_last_logits: Dict[int, torch.Tensor] = {}
@@ -479,10 +487,14 @@ class IDLMBlockN(DllmAlgorithm):
 
         # Batched pre-forward sampling for cold start t0
         if pre_sample_logits:
-            sampled, _ = _batched_sample(
-                torch.stack(pre_sample_logits),
-                self.temperature, self.top_k, self.top_p,
-            )
+            stacked_pre = torch.stack(pre_sample_logits)
+            if self.greedy_select:
+                sampled = stacked_pre.argmax(dim=-1)
+            else:
+                sampled, _ = _batched_sample(
+                    stacked_pre,
+                    self.temperature, self.top_k, self.top_p,
+                )
             sampled_cpu = sampled.tolist()
             for i, bid in enumerate(pre_sample_bids):
                 tok = sampled_cpu[i]
@@ -735,9 +747,14 @@ class IDLMBlockN(DllmAlgorithm):
 
                     # Sample clean positions only (1 per request instead of gs)
                     clean_logits = all_sample_logits[clean_indices]
-                    clean_ids, _ = _batched_sample(
-                        clean_logits, self.temperature, self.top_k, self.top_p
-                    )
+                    if self.greedy_select:
+                        # Argmax clean tokens (matches reference behaviour:
+                        # greedy select + probabilistic verify).
+                        clean_ids = clean_logits.argmax(dim=-1)
+                    else:
+                        clean_ids, _ = _batched_sample(
+                            clean_logits, self.temperature, self.top_k, self.top_p
+                        )
 
                     # Argmax + softmax for draft positions (skip expensive sampling)
                     all_sample_ids_gpu = torch.empty(
