@@ -33,3 +33,9 @@ Thumbs.db
 tmp*/
 
 .omc
+
+# tclaude loop artefacts (working docs, not code)
+AGENT_PROMPT.md
+PLAN.md
+SUCCESS_CONDITION.md
+agent_logs/
