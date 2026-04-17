@@ -600,20 +600,31 @@ class IDLMBlockN(DllmAlgorithm):
 
             verify_count = len(all_gather_idx)  # nv * vns
             combined_indices = all_gather_idx + sample_logit_indices
+            idx_total = len(combined_indices)
+            spec_total = len(all_spec_vals)
 
             if combined_indices:
-                # Single gather + single argmax for everything
-                combined_logits = full_logits[
-                    torch.tensor(combined_indices, dtype=torch.long, device=device)
-                ]
+                # Single H2D upload: concat [combined_indices | all_spec_vals].
+                # Saves one torch.tensor(...) dispatch per forward vs uploading separately.
+                if spec_total > 0:
+                    _packed = torch.tensor(
+                        combined_indices + all_spec_vals,
+                        dtype=torch.long, device=device,
+                    )
+                    combined_t = _packed[:idx_total]
+                    all_spec_vals_t = _packed[idx_total:]
+                else:
+                    combined_t = torch.tensor(
+                        combined_indices, dtype=torch.long, device=device,
+                    )
+                    all_spec_vals_t = None
+
+                combined_logits = full_logits[combined_t]
                 combined_argmax = combined_logits.argmax(dim=-1)
 
                 # Split results
                 if verify_count > 0:
                     all_corr_tokens_gpu = combined_argmax[:verify_count]
-                    all_spec_vals_t = torch.tensor(
-                        all_spec_vals, dtype=torch.long, device=device
-                    )
                     all_accepted_gpu = all_spec_vals_t == all_corr_tokens_gpu
 
                 if sample_logit_indices:
@@ -642,12 +653,15 @@ class IDLMBlockN(DllmAlgorithm):
                         if _need_draft_probs:
                             all_draft_prob_list.append(old_draft_probs[bid][si])
 
-                all_clean_logits = full_logits[
-                    torch.tensor(all_gather_idx, dtype=torch.long, device=device)
-                ]
-                all_spec_vals_t = torch.tensor(
-                    all_spec_vals, dtype=torch.long, device=device
+                # Single H2D upload: concat [all_gather_idx | all_spec_vals].
+                # Saves one torch.tensor(...) dispatch per forward.
+                _n_gather = len(all_gather_idx)
+                _packed = torch.tensor(
+                    all_gather_idx + all_spec_vals,
+                    dtype=torch.long, device=device,
                 )
+                all_clean_logits = full_logits[_packed[:_n_gather]]
+                all_spec_vals_t = _packed[_n_gather:]
 
                 if self.fast_verify:
                     spec_logit_vals = all_clean_logits.gather(
