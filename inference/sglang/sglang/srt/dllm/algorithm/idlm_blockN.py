@@ -463,9 +463,7 @@ class IDLMBlockN(DllmAlgorithm):
                 n_new = seq_len - prefix_len
                 rpx = req_pool_indices_cpu[bid]
                 last_idx = offset + n_new - 1
-                self._prev_last_logits[rpx] = (
-                    full_logits[last_idx].detach().clone()
-                )
+                self._prev_last_logits[rpx] = full_logits[last_idx].clone()
                 offset += n_new
 
             self._stats["total_forwards"] += 1
@@ -699,7 +697,9 @@ class IDLMBlockN(DllmAlgorithm):
         # Save last logits for each prefill request (reuses the pre-uploaded
         # prefill_idx_t from the fused Phase-1 H2D).
         if prefill_bids:
-            prefill_logits = full_logits[prefill_idx_t].detach().clone()
+            # Advanced indexing with a tensor returns a fresh allocation
+            # (not a view), so .detach().clone() was redundant overhead.
+            prefill_logits = full_logits.index_select(0, prefill_idx_t)
             for k, bid in enumerate(prefill_bids):
                 rpx = req_pool_indices_cpu[bid]
                 self._prev_last_logits[rpx] = prefill_logits[k]
@@ -996,9 +996,10 @@ class IDLMBlockN(DllmAlgorithm):
                 )
 
             # Non-greedy path needs full_logits at _idx_t on GPU for the next
-            # verify round; pre-issue the gather + clone so it overlaps too.
+            # verify round; pre-issue the gather so it overlaps too.
+            # index_select returns fresh allocator memory — no extra clone.
             if self.temperature > 0:
-                _all_saved_early = full_logits[_idx_t].detach().clone()
+                _all_saved_early = full_logits.index_select(0, _idx_t)
 
         # --- Now sync: verify-D2H overlaps with the early scatter above ---
         # The side-stream copy (issued when _mega_packed was built) has been
@@ -1112,8 +1113,9 @@ class IDLMBlockN(DllmAlgorithm):
             # work rather than waiting for the gather launch at assembly time
             # (~line 1117). Only the non-greedy path needs the gather; the
             # greedy path uses _saved_argmax from _mega_cpu instead.
+            # index_select returns fresh memory — drop redundant clone.
             if self.temperature > 0 and _idx_t is not None:
-                _all_saved_early = full_logits[_idx_t].detach().clone()
+                _all_saved_early = full_logits.index_select(0, _idx_t)
 
         # ── Step 3: Batched KV trim index lookup (decode only) ─────
         trim_counts = {}
@@ -1181,7 +1183,7 @@ class IDLMBlockN(DllmAlgorithm):
             _all_saved = (
                 _all_saved_early
                 if _all_saved_early is not None
-                else full_logits[_idx_t].detach().clone()
+                else full_logits.index_select(0, _idx_t)
             )
             for k, bid in enumerate(_logit_save_bids):
                 _saved_logits[bid] = _all_saved[k]
