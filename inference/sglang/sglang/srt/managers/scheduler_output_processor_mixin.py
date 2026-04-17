@@ -563,6 +563,14 @@ class SchedulerOutputProcessorMixin:
                 req.kv_committed_len -= trim_count
                 req.kv_allocated_len -= trim_count
                 req.dllm_kv_valid_len = req.kv_committed_len
+                # Truncate fill_ids to kv_committed_len so that
+                # cache_unfinished_req does not insert already-freed KV
+                # positions (the trimmed tail) into the radix tree.
+                # Without this, the trimmed slots land in the tree and are
+                # later freed a second time on tree eviction or duplicate
+                # insert, causing available_size > max_total_num_tokens.
+                if req.fill_ids is not None:
+                    req.fill_ids = req.fill_ids[:req.kv_committed_len]
             else:
                 req.dllm_kv_valid_len = None
 
