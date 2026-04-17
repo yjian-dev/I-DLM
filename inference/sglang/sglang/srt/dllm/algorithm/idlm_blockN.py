@@ -1020,8 +1020,13 @@ class IDLMBlockN(DllmAlgorithm):
             }
             kv_offset += tc
 
-        # Debug logging for single request
-        if batch_size == 1 and not is_prefill[0]:
+        # Debug logging for single request (guard on DEBUG level to avoid
+        # per-forward fstring/I-O overhead at bs=1 in production).
+        if (
+            batch_size == 1
+            and not is_prefill[0]
+            and logger.isEnabledFor(logging.DEBUG)
+        ):
             rpx0 = req_pool_indices_cpu[0]
             ct = case_types[0]
             out_toks = next_token_ids_list[0] if next_token_ids_list else []
@@ -1029,7 +1034,7 @@ class IDLMBlockN(DllmAlgorithm):
             tc = self._kv_trim_info.get(rpx0, {}).get('trim_count', '?')
             n_pend = self._pending.get(rpx0, '∅')
             n_specs = self._spec_tokens.get(rpx0, [])
-            logger.info(
+            logger.debug(
                 f"[STEP] {ct} t0={t0_tokens[0]} "
                 f"→ out={out_toks} adv={adv} trim={tc} "
                 f"next: pend={n_pend} specs={n_specs[:3]}..."

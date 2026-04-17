@@ -332,7 +332,18 @@ class MambaPool:
         return self.mamba_cache
 
     def mamba2_layer_cache(self, layer_id: int):
-        return self.mamba_cache.at_layer_idx(layer_id)
+        # Per-layer state view is immutable once the pool is built (underlying
+        # tensors are fixed; only their contents change across forwards). Cache
+        # the dataclass view so 24× per-forward calls don't rebuild it.
+        cache = getattr(self, "_mamba2_layer_view_cache", None)
+        if cache is None:
+            cache = {}
+            self._mamba2_layer_view_cache = cache
+        v = cache.get(layer_id)
+        if v is None:
+            v = self.mamba_cache.at_layer_idx(layer_id)
+            cache[layer_id] = v
+        return v
 
     def available_size(self):
         return len(self.free_slots)
