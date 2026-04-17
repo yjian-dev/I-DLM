@@ -27,6 +27,7 @@ import logging
 import time
 from typing import Dict, List, Tuple, Union
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -218,6 +219,16 @@ class IDLMBlockN(DllmAlgorithm):
         self._kv_trim_info: Dict[int, dict] = {}
         self._advance_override: Dict[int, int] = {}
 
+        # Ring of pinned int64 CPU buffers for hot-path H2D uploads. Using
+        # numpy views + non_blocking .to(device) skips the per-call
+        # torch.tensor(list, device=...) allocator + pageable-staging that
+        # otherwise forces a sync H2D. Ring size covers up to 8 uploads
+        # in flight (3/forward × >2 forwards before the ring wraps).
+        self._h2d_pin_bufs: List[torch.Tensor] = []
+        self._h2d_pin_views: List[np.ndarray] = []
+        self._h2d_ring_idx: int = 0
+        self._h2d_ring_size: int = 8
+
         self._stats = {
             "total_forwards": 0,
             "total_tokens": 0,
@@ -243,6 +254,34 @@ class IDLMBlockN(DllmAlgorithm):
             f"spec_verify={self.use_spec_verify}, verify_alpha={self.verify_alpha}, "
             f"conditional_lora={self.conditional_lora}"
         )
+
+    def _upload_int_list(
+        self, values: List[int], device: torch.device,
+    ) -> torch.Tensor:
+        """Upload a Python int list to `device` via pinned-CPU + async H2D.
+
+        Preallocates a ring of pinned int64 CPU buffers and copies the list
+        in via a numpy view (one C-level memcpy from the list to pinned
+        memory). The resulting ``.to(device, non_blocking=True)`` returns
+        immediately: the H2D happens on the CUDA stream while the host
+        continues. The ring prevents back-to-back uploads from overwriting
+        a buffer whose H2D is still in flight.
+        """
+        n = len(values)
+        if n == 0:
+            return torch.empty(0, dtype=torch.long, device=device)
+        if not self._h2d_pin_bufs or self._h2d_pin_bufs[0].numel() < n:
+            new_size = max(n * 2, 1024)
+            self._h2d_pin_bufs = [
+                torch.empty(new_size, dtype=torch.long, pin_memory=True)
+                for _ in range(self._h2d_ring_size)
+            ]
+            self._h2d_pin_views = [b.numpy() for b in self._h2d_pin_bufs]
+            self._h2d_ring_idx = 0
+        idx = self._h2d_ring_idx
+        self._h2d_ring_idx = (idx + 1) % self._h2d_ring_size
+        self._h2d_pin_views[idx][:n] = values
+        return self._h2d_pin_bufs[idx][:n].to(device, non_blocking=True)
 
     def cleanup_request(self, req_pool_idx: int):
         """Remove all per-request state for a finished request.
@@ -542,9 +581,7 @@ class IDLMBlockN(DllmAlgorithm):
                 # Last token position in the ragged batch for this request
                 last_idx = base_offsets[bid] + extend_lens_cpu[bid] - 1
                 prefill_logit_indices.append(last_idx)
-            prefill_idx_t = torch.tensor(
-                prefill_logit_indices, dtype=torch.long, device=device
-            )
+            prefill_idx_t = self._upload_int_list(prefill_logit_indices, device)
             prefill_logits = full_logits[prefill_idx_t].detach().clone()
             for k, bid in enumerate(prefill_bids):
                 rpx = req_pool_indices_cpu[bid]
@@ -604,19 +641,17 @@ class IDLMBlockN(DllmAlgorithm):
             spec_total = len(all_spec_vals)
 
             if combined_indices:
-                # Single H2D upload: concat [combined_indices | all_spec_vals].
-                # Saves one torch.tensor(...) dispatch per forward vs uploading separately.
+                # Single H2D upload via pinned CPU buffer: concat
+                # [combined_indices | all_spec_vals]. Pinned + non_blocking
+                # lets the host continue while the H2D runs on the stream.
                 if spec_total > 0:
-                    _packed = torch.tensor(
-                        combined_indices + all_spec_vals,
-                        dtype=torch.long, device=device,
+                    _packed = self._upload_int_list(
+                        combined_indices + all_spec_vals, device,
                     )
                     combined_t = _packed[:idx_total]
                     all_spec_vals_t = _packed[idx_total:]
                 else:
-                    combined_t = torch.tensor(
-                        combined_indices, dtype=torch.long, device=device,
-                    )
+                    combined_t = self._upload_int_list(combined_indices, device)
                     all_spec_vals_t = None
 
                 combined_logits = full_logits[combined_t]
@@ -634,17 +669,19 @@ class IDLMBlockN(DllmAlgorithm):
                 _t_vs_after_verify = time.perf_counter()
                 _t_vs_after_sample = time.perf_counter()
         else:
-            # ── Non-greedy path: separate verify + sample ──
+            # ── Non-greedy path: verify + sample. Build all index lists
+            # up-front and fold them into a single pinned-buffer H2D upload
+            # ([gather_idx | sample_idx | spec_vals]). Sliced views drive
+            # the verify and sample gathers below.
+            all_gather_idx = []
+            all_spec_vals = []
+            all_draft_prob_list = []
+            _need_draft_probs = (
+                self.temperature > 0
+                and not self.fast_verify
+            )
             if self.use_spec_verify and verify_bids:
                 nv = len(verify_bids)
-
-                all_gather_idx = []
-                all_spec_vals = []
-                all_draft_prob_list = []
-                _need_draft_probs = (
-                    self.temperature > 0
-                    and not self.fast_verify
-                )
                 for bid in verify_bids:
                     base = base_offsets[bid]
                     for si in range(vns):
@@ -653,15 +690,22 @@ class IDLMBlockN(DllmAlgorithm):
                         if _need_draft_probs:
                             all_draft_prob_list.append(old_draft_probs[bid][si])
 
-                # Single H2D upload: concat [all_gather_idx | all_spec_vals].
-                # Saves one torch.tensor(...) dispatch per forward.
-                _n_gather = len(all_gather_idx)
-                _packed = torch.tensor(
-                    all_gather_idx + all_spec_vals,
-                    dtype=torch.long, device=device,
+            _n_gather = len(all_gather_idx)
+            _n_sample = len(sample_logit_indices)
+            _n_spec = len(all_spec_vals)
+            if _n_gather + _n_sample + _n_spec > 0:
+                _packed_all = self._upload_int_list(
+                    all_gather_idx + sample_logit_indices + all_spec_vals,
+                    device,
                 )
-                all_clean_logits = full_logits[_packed[:_n_gather]]
-                all_spec_vals_t = _packed[_n_gather:]
+                _sample_t = _packed_all[_n_gather : _n_gather + _n_sample]
+            else:
+                _packed_all = None
+                _sample_t = None
+
+            if _n_gather > 0:
+                all_clean_logits = full_logits[_packed_all[:_n_gather]]
+                all_spec_vals_t = _packed_all[_n_gather + _n_sample:]
 
                 if self.fast_verify:
                     spec_logit_vals = all_clean_logits.gather(
@@ -746,9 +790,9 @@ class IDLMBlockN(DllmAlgorithm):
 
             # Speculative sampling for ALL verify + cold bids (before knowing verify results)
             if sample_logit_indices:
-                all_sample_logits = full_logits[
-                    torch.tensor(sample_logit_indices, dtype=torch.long, device=device)
-                ]
+                # Index tensor was uploaded above as part of the single packed
+                # H2D (see _packed_all). Reuse the slice to avoid a second upload.
+                all_sample_logits = full_logits[_sample_t]
 
                 if self.temperature > 0:
                     # Split: sample only CLEAN positions (expensive top_k/top_p),
@@ -888,9 +932,10 @@ class IDLMBlockN(DllmAlgorithm):
                 _logit_save_bids.append(bid)
 
             n_acc = len(acc_steps_list)
-            _packed_idx = torch.tensor(
-                acc_steps_list + _logit_save_indices,
-                dtype=torch.long, device=device,
+            # Pinned-buffer upload: [acc_steps | logit_save_indices] packed.
+            # One async H2D per forward for the post-sync scatter + logit save.
+            _packed_idx = self._upload_int_list(
+                acc_steps_list + _logit_save_indices, device,
             )
             acc_steps_t = _packed_idx[:n_acc]
             _idx_t = _packed_idx[n_acc:]
