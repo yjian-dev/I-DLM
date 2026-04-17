@@ -819,6 +819,39 @@ class IDLMBlockN(DllmAlgorithm):
         if self._timing_enabled:
             _t_phase3_end = time.perf_counter()
 
+        # ── DeltaNet state scatter ────────────────────────────────
+        # Scatter the recurrent linear-attn state back to the last-accepted
+        # position after the verify forward (analogous to MTP's mamba state
+        # scatter). Without this, MASK positions would permanently pollute
+        # the state. For dense attention backends (e.g., standard paged
+        # attention on Qwen3), the method is absent and this is a no-op.
+        #
+        # accepted_steps[req] = 0-indexed position within block_size=2*N-1:
+        #   verify + spec rejected: reject_at[bid] (state kept through pos 0)
+        #   verify + all accepted : len(old_specs[bid]) (state kept through pending+specs)
+        #   cold start            : 0 (state kept only through pos 0 = t0)
+        # Ordering follows decode_bids, matching mamba_cache_indices' decode slice.
+        if decode_bids:
+            acc_steps_list = []
+            for bid in decode_bids:
+                if bid in reject_at:
+                    acc_steps_list.append(reject_at[bid])
+                elif case_types[bid] == 'V':
+                    acc_steps_list.append(len(old_specs[bid]))
+                else:
+                    acc_steps_list.append(0)
+            attn_backend = model_runner.attn_backend
+            if hasattr(attn_backend, 'update_mamba_state_after_mtp_verify'):
+                acc_steps_t = torch.tensor(
+                    acc_steps_list, dtype=torch.int32, device=device
+                )
+                attn_backend.update_mamba_state_after_mtp_verify(
+                    accepted_steps=acc_steps_t,
+                    mamba_track_indices=None,
+                    mamba_steps_to_track=None,
+                    model=model_runner.model,
+                )
+
         # ── Step 3: Batched KV trim index lookup (decode only) ─────
         trim_counts = {}
         advances = {}
