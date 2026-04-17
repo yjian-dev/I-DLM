@@ -227,7 +227,15 @@ class IDLMBlockN(DllmAlgorithm):
         self._h2d_pin_bufs: List[torch.Tensor] = []
         self._h2d_pin_views: List[np.ndarray] = []
         self._h2d_ring_idx: int = 0
-        self._h2d_ring_size: int = 8
+        # Ring size must exceed (uploads/forward × in-flight forwards). Each
+        # decode forward issues ~4 non_blocking H2D uploads, and under CUDA
+        # graphs + high concurrency 10+ forwards can have outstanding H2D in
+        # flight. An 8-slot ring wrapped before the GPU DMA actually consumed
+        # pinned memory, handing the GPU stale bytes and corrupting
+        # acc_steps / gather indices / scatter inputs — ARC-C accuracy
+        # collapsed from 93% at 1 concurrent to 48% at 64 concurrent. 1024
+        # slots give >100× headroom at <1 MB pinned CPU memory.
+        self._h2d_ring_size: int = 1024
 
         # Async D2H for verify/sample packed tensor. Side stream lets the
         # D2H memcpy overlap with the default-stream post-forward GPU work
