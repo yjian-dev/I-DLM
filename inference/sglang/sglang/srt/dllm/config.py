@@ -41,6 +41,7 @@ class DllmConfig:
             "SDARForCausalLM": {"block_size": 4, "mask_id": 151669},
             "SDARMoeForCausalLM": {"block_size": 4, "mask_id": 151669},
             "Qwen3ForCausalLM": {"block_size": 4, "mask_id": 151669},
+            "SDARHybridForCausalLM": {"block_size": 3, "mask_id": 248077},
         }
 
         arch = model_config.hf_config.architectures[0]

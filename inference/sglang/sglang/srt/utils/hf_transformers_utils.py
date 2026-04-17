@@ -70,6 +70,7 @@ from sglang.srt.configs import (
     Step3p5Config,
     Step3VLConfig,
 )
+from sglang.srt.configs.qwen3_5 import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
 from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config
 from sglang.srt.configs.internvl import InternVLChatConfig
 from sglang.srt.connector import create_remote_connector
@@ -101,6 +102,8 @@ _CONFIG_REGISTRY: List[Type[PretrainedConfig]] = [
     DeepseekVLV2Config,
     Qwen3_5Config,
     Qwen3_5MoeConfig,
+    Qwen3_5TextConfig,
+    Qwen3_5MoeTextConfig,
     JetNemotronConfig,
     JetVLMConfig,
     KimiK25Config,
