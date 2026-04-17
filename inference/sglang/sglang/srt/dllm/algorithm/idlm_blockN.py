@@ -229,6 +229,15 @@ class IDLMBlockN(DllmAlgorithm):
         self._h2d_ring_idx: int = 0
         self._h2d_ring_size: int = 8
 
+        # Async D2H for verify/sample packed tensor. Side stream lets the
+        # D2H memcpy overlap with the default-stream post-forward GPU work
+        # (early scatter + saved-logits gather) instead of serializing on
+        # `_mega_packed.tolist()`. Lazily initialized on first use so we
+        # don't pay torch.cuda.Stream creation unless a decode forward runs.
+        self._d2h_stream = None  # type: ignore[assignment]
+        self._d2h_pin_mega: torch.Tensor = None  # type: ignore[assignment]
+        self._d2h_ready_event = None  # type: ignore[assignment]
+
         self._stats = {
             "total_forwards": 0,
             "total_tokens": 0,
@@ -895,6 +904,49 @@ class IDLMBlockN(DllmAlgorithm):
 
         _mega_packed = torch.cat(gpu_parts) if gpu_parts else None
 
+        # ── Async D2H on side stream (iter-14) ───────────────────────
+        # Stage the verify/sample pack into pinned CPU memory via a side
+        # CUDA stream so the D2H copy runs concurrently with the default
+        # stream's post-forward GPU work (early scatter + saved-logits
+        # gather below, and/or the next Phase-3 build-up at small batch).
+        # Without a side stream, `.tolist()` is serialized behind any
+        # pending default-stream GPU work because the D2H itself shares
+        # the default stream. `record_stream` keeps the caching allocator
+        # from reusing the tensor memory before the side-stream copy
+        # finishes. For small tensors (bs=1: ~7 int64s) the win is
+        # modest; at bs=16/32 where early scatter fires, the overlap
+        # is larger.
+        _mega_n = 0
+        if _mega_packed is not None:
+            if self._d2h_stream is None:
+                self._d2h_stream = torch.cuda.Stream(device=device)
+            _mega_n = _mega_packed.numel()
+            _mega_dtype = _mega_packed.dtype
+            if (
+                self._d2h_pin_mega is None
+                or self._d2h_pin_mega.numel() < _mega_n
+                or self._d2h_pin_mega.dtype != _mega_dtype
+            ):
+                self._d2h_pin_mega = torch.empty(
+                    max(_mega_n * 2, 64),
+                    dtype=_mega_dtype,
+                    pin_memory=True,
+                )
+            # Default stream has just produced _mega_packed via torch.cat.
+            # Record a ready-event so the side stream waits on the cat.
+            _cat_done = torch.cuda.Event()
+            _cat_done.record()
+            # Tell caching allocator not to reuse _mega_packed memory
+            # until the side stream has finished reading it.
+            _mega_packed.record_stream(self._d2h_stream)
+            with torch.cuda.stream(self._d2h_stream):
+                self._d2h_stream.wait_event(_cat_done)
+                self._d2h_pin_mega[:_mega_n].copy_(
+                    _mega_packed, non_blocking=True
+                )
+            self._d2h_ready_event = torch.cuda.Event()
+            self._d2h_ready_event.record(self._d2h_stream)
+
         # ── Early DeltaNet scatter + saved-logits gather (GPU-only path) ──
         # When the iter-9 GPU-side acc_steps path is active (n_dec >= 8,
         # nv > 0), acc_steps_t / _idx_t are fully computable from
@@ -949,8 +1001,15 @@ class IDLMBlockN(DllmAlgorithm):
                 _all_saved_early = full_logits[_idx_t].detach().clone()
 
         # --- Now sync: verify-D2H overlaps with the early scatter above ---
+        # The side-stream copy (issued when _mega_packed was built) has been
+        # running in parallel with the default-stream early-scatter/gather.
+        # We only need to wait for the copy to finish before reading the
+        # pinned CPU buffer — no GPU sync on the default stream is needed
+        # here. At bs=1 where _mega_packed is ~7 int64s the copy is tiny
+        # but we still avoid stalling on any pending default-stream work.
         if _mega_packed is not None:
-            _mega_cpu = _mega_packed.tolist()
+            self._d2h_ready_event.synchronize()
+            _mega_cpu = self._d2h_pin_mega[:_mega_n].tolist()
         else:
             _mega_cpu = []
 
