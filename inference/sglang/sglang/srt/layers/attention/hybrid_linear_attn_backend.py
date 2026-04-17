@@ -149,6 +149,10 @@ class MambaAttnBackendBase(AttentionBackend):
         self.cached_cuda_graph_decode_query_start_loc: torch.Tensor = None
         self.cached_cuda_graph_verify_query_start_loc: torch.Tensor = None
         self.conv_states_shape: tuple[int, int] = None
+        # DLLM block-decode block size; subclasses (e.g. GDNAttnBackend) set
+        # this from DllmConfig when running a diffusion LLM. 0 means "not a
+        # DLLM model", in which case DLLM_EXTEND paths should never fire.
+        self.dllm_block_size: int = 0
 
     def _forward_metadata(self, forward_batch: ForwardBatch):
         bs = forward_batch.batch_size
@@ -466,7 +470,13 @@ class MambaAttnBackendBase(AttentionBackend):
             self.query_start_loc_list[bs - 1].copy_(
                 self.cached_cuda_graph_decode_query_start_loc[: bs + 1]
             )
-        elif forward_mode.is_target_verify():
+        elif forward_mode.is_target_verify() or forward_mode.is_dllm_extend():
+            # DLLM_EXTEND has the same [bs × block_size] token layout as
+            # target_verify: bs requests, block_size tokens each, contiguous.
+            # init_cuda_graph_state built cached_cuda_graph_verify_query_start_loc
+            # with step = (max_num_tokens // max_bs), which equals draft_token_num
+            # for MTP and dllm_block_size for DLLM — so the same cached tensor
+            # works for both paths.
             self.query_start_loc_list[bs - 1].copy_(
                 self.cached_cuda_graph_verify_query_start_loc[: bs + 1]
             )
@@ -501,9 +511,15 @@ class MambaAttnBackendBase(AttentionBackend):
         spec_info: Optional[SpecInput],
         seq_lens_cpu: Optional[torch.Tensor],
     ):
-        num_padding = torch.count_nonzero(
-            seq_lens_cpu == self.get_cuda_graph_seq_len_fill_value()
-        )
+        # For DLLM, CudaGraphRunner pads seq_lens with dllm_block_size rather
+        # than the backend's default fill value (1), so detect padding against
+        # the block_size for DLLM_EXTEND forwards. See CudaGraphRunner.__init__
+        # seq_len_fill_value selection.
+        if forward_mode.is_dllm_extend() and self.dllm_block_size > 0:
+            fill_value = self.dllm_block_size
+        else:
+            fill_value = self.get_cuda_graph_seq_len_fill_value()
+        num_padding = torch.count_nonzero(seq_lens_cpu == fill_value)
         # Make sure forward metadata is correctly handled for padding reqs
         req_pool_indices[bs - num_padding :] = 0
         mamba_indices = self.req_to_token_pool.get_mamba_indices(req_pool_indices)
@@ -521,7 +537,15 @@ class MambaAttnBackendBase(AttentionBackend):
                 self.query_start_loc_list[bs - 1][bs - num_padding :].fill_(
                     bs - num_padding
                 )
-        elif forward_mode.is_target_verify():
+        elif forward_mode.is_target_verify() or forward_mode.is_dllm_extend():
+            # DLLM_EXTEND mirrors target_verify's block layout. For DLLM
+            # spec_info is None; use self.dllm_block_size instead of
+            # spec_info.draft_token_num for the padding-fill fallback.
+            block_tokens = (
+                spec_info.draft_token_num
+                if forward_mode.is_target_verify()
+                else self.dllm_block_size
+            )
             if num_padding == 0:
                 self.query_start_loc_list[bs - 1].copy_(
                     self.cached_cuda_graph_verify_query_start_loc[: bs + 1]
@@ -531,7 +555,7 @@ class MambaAttnBackendBase(AttentionBackend):
                     self.cached_cuda_graph_verify_query_start_loc[: bs - num_padding]
                 )
                 self.query_start_loc_list[bs - 1][bs - num_padding :].fill_(
-                    (bs - num_padding) * spec_info.draft_token_num
+                    (bs - num_padding) * block_tokens
                 )
         else:
             raise ValueError(f"Invalid forward mode: {forward_mode=}")
