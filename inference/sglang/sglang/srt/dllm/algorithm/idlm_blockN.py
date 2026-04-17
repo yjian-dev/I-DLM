@@ -960,13 +960,13 @@ class IDLMBlockN(DllmAlgorithm):
         _idx_t = None
         _logit_save_bids = []
         if decode_bids:
-            # iter-9: compute acc_steps + save_idx on GPU from all_accepted_gpu.
-            # For verify bids: acc_steps = len of all-True prefix in its row of
-            # all_accepted_gpu.view(nv,vns) = cumprod(1).sum(1). For cold bids
-            # the value is 0. dec_vbid_map_t (pre-uploaded) maps each decode
-            # slot to its verify-row or -1. This removes the last post-sync
-            # H2D upload (acc_steps + _logit_save_indices) per forward.
-            if nv > 0 and all_accepted_gpu is not None:
+            # iter-10: gate the iter-9 GPU-side acc_steps/save_idx path to
+            # n_dec >= 8. At small batch the extra GPU kernels (cumprod+sum+
+            # where+clamp+cast, ~6 launches) cost more CPU-dispatch than the
+            # single H2D they replace; at n_dec >= 8 the H2D saving dominates
+            # (iter-9 data: +5-6 pp job_tps at bs=16/32). For n_dec < 8 fall
+            # back to the iter-8 CPU scan and upload via the pinned ring.
+            if n_dec >= 8 and nv > 0 and all_accepted_gpu is not None:
                 acc_counts_v_gpu = (
                     all_accepted_gpu.view(nv, vns)
                     .to(torch.int64).cumprod(dim=1).sum(dim=1)
@@ -978,12 +978,28 @@ class IDLMBlockN(DllmAlgorithm):
                     acc_counts_v_gpu[safe_idx],
                     torch.zeros_like(dec_vbid_map_t),
                 )
+                _idx_t = dec_base_t + acc_steps_decode_gpu
+                acc_steps_t = acc_steps_decode_gpu.to(torch.int32)
             else:
-                acc_steps_decode_gpu = torch.zeros(
-                    n_dec, dtype=torch.int64, device=device,
+                acc_steps_list = [0] * n_dec
+                _logit_save_list = [0] * n_dec
+                for k, bid in enumerate(decode_bids):
+                    base = dec_base_offsets_list[k]
+                    if bid in reject_at:
+                        si = reject_at[bid]
+                        acc_steps_list[k] = si
+                        _logit_save_list[k] = base + si
+                    elif case_types[bid] == 'V':
+                        nspec = len(old_specs[bid])
+                        acc_steps_list[k] = nspec
+                        _logit_save_list[k] = base + nspec
+                    else:  # cold
+                        _logit_save_list[k] = base
+                _packed_idx = self._upload_int_list(
+                    acc_steps_list + _logit_save_list, device
                 )
-            _idx_t = dec_base_t + acc_steps_decode_gpu
-            acc_steps_t = acc_steps_decode_gpu.to(torch.int32)
+                acc_steps_t = _packed_idx[:n_dec].to(torch.int32)
+                _idx_t = _packed_idx[n_dec:]
             _logit_save_bids = list(decode_bids)
 
             attn_backend = model_runner.attn_backend
