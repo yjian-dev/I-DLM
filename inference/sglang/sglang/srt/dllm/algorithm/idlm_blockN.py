@@ -1048,6 +1048,14 @@ class IDLMBlockN(DllmAlgorithm):
                     model=model_runner.model,
                 )
 
+            # Pre-issue the saved-logits gather right after scatter so both
+            # GPU kernels overlap with the upcoming CPU KV-trim + assembly
+            # work rather than waiting for the gather launch at assembly time
+            # (~line 1117). Only the non-greedy path needs the gather; the
+            # greedy path uses _saved_argmax from _mega_cpu instead.
+            if self.temperature > 0 and _idx_t is not None:
+                _all_saved_early = full_logits[_idx_t].detach().clone()
+
         # ── Step 3: Batched KV trim index lookup (decode only) ─────
         trim_counts = {}
         advances = {}
