@@ -479,6 +479,13 @@ class IDLMBlockN(DllmAlgorithm):
         pre_sample_logits = []
         pre_sample_bids = []
 
+        # Coalesce per-bid scalar `input_ids[offset] = val` writes into a
+        # single `index_put_` per forward. Each scalar write otherwise issues
+        # its own H2D copy + kernel launch (aten::index_put_ + aten::copy_),
+        # which dominated the bs=1 CPU-bubble fraction in the iter-6 trace.
+        p1_offsets: List[int] = []
+        p1_values: List[int] = []
+
         for bid in range(batch_size):
             rpx = req_pool_indices_cpu[bid]
 
@@ -494,9 +501,11 @@ class IDLMBlockN(DllmAlgorithm):
             base = base_offsets[bid]
 
             if pending is not None and specs:
-                forward_batch.input_ids[base + 0] = pending
+                p1_offsets.append(base)
+                p1_values.append(pending)
                 for si, sv in enumerate(specs):
-                    forward_batch.input_ids[base + 1 + si] = sv
+                    p1_offsets.append(base + 1 + si)
+                    p1_values.append(sv)
                 case_types.append('V')
                 t0_tokens.append(pending)
                 old_specs[bid] = specs
@@ -504,14 +513,16 @@ class IDLMBlockN(DllmAlgorithm):
             else:
                 forced = self._force_next_token.pop(rpx, None)
                 if forced is not None:
-                    forward_batch.input_ids[base] = forced
+                    p1_offsets.append(base)
+                    p1_values.append(forced)
                     t0_tokens.append(forced)
                     was_forced[bid] = True
                 else:
                     # Greedy shortcut: use cached argmax directly (no GPU tensor needed)
                     cached_argmax = self._prev_last_argmax.pop(rpx, None)
                     if cached_argmax is not None:
-                        forward_batch.input_ids[base] = cached_argmax
+                        p1_offsets.append(base)
+                        p1_values.append(cached_argmax)
                         t0_tokens.append(cached_argmax)
                     else:
                         prev = self._prev_last_logits.get(rpx)
@@ -520,7 +531,8 @@ class IDLMBlockN(DllmAlgorithm):
                             pre_sample_bids.append(bid)
                             t0_tokens.append(None)
                         else:
-                            forward_batch.input_ids[base] = self.mask_id
+                            p1_offsets.append(base)
+                            p1_values.append(self.mask_id)
                             t0_tokens.append(self.mask_id)
                 case_types.append('C')
 
@@ -537,8 +549,18 @@ class IDLMBlockN(DllmAlgorithm):
             sampled_cpu = sampled.tolist()
             for i, bid in enumerate(pre_sample_bids):
                 tok = sampled_cpu[i]
-                forward_batch.input_ids[base_offsets[bid]] = tok
+                p1_offsets.append(base_offsets[bid])
+                p1_values.append(tok)
                 t0_tokens[bid] = tok
+
+        # Flush all phase-1 input_ids writes as ONE scatter: one packed H2D
+        # upload (offsets || values) + one index_put_ dispatch.
+        if p1_offsets:
+            n_p1 = len(p1_offsets)
+            _p1_packed = self._upload_int_list(p1_offsets + p1_values, device)
+            p1_offs_t = _p1_packed[:n_p1]
+            p1_vals_t = _p1_packed[n_p1:]
+            forward_batch.input_ids.index_put_((p1_offs_t,), p1_vals_t)
 
         if self._timing_enabled:
             _t_phase1_end = time.perf_counter()
