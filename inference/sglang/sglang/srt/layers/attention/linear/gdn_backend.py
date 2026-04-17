@@ -226,6 +226,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
         except Exception:
             self.dllm_config = None
         self.is_dllm_model = self.dllm_config is not None
+        # Expose block_size on the base class so MambaAttnBackendBase's cuda
+        # graph capture/replay helpers can build query_start_loc for the
+        # DLLM_EXTEND forward mode (no spec_info is available for DLLM).
+        if self.is_dllm_model:
+            self.dllm_block_size = self.dllm_config.block_size
 
     def forward_decode(
         self,
