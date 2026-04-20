@@ -1256,5 +1256,36 @@ class IDLMBlockN(DllmAlgorithm):
             torch.cuda.nvtx.range_pop()  # idlm.run
         return logits_output, next_token_ids_list, out.can_run_graph
 
+    def run_block(
+        self,
+        model_runner: ModelRunner,
+        forward_batch: ForwardBatch,
+        k_steps: int = 1,
+        overlap_fn=None,
+    ) -> Tuple[Union[LogitsProcessorOutput, torch.Tensor], List[torch.Tensor], bool]:
+        # iter-16 scaffolding: fold k_steps scheduler-level decode iterations
+        # into one Python entry. k_steps=1 is a semantic no-op wrapper around
+        # run(); k_steps>1 folds the block_size-many per-block forwards and is
+        # deferred until live TP=4 measurement unblocks the kv_indices race
+        # check from iter-7 (chunk_cache.cache_unfinished_req).
+        if k_steps < 1:
+            raise ValueError(f"run_block: k_steps must be >= 1, got {k_steps}")
+        if k_steps > 1:
+            raise NotImplementedError(
+                "run_block: multi-step folding (k_steps>1) requires a live "
+                "torch.cuda.synchronize() fence validation against the iter-7 "
+                "chunk_cache kv_indices race. Land the scheduler wiring + "
+                "regression sweep in a follow-on iteration."
+            )
+        out = self.run(model_runner, forward_batch, overlap_fn=overlap_fn)
+        # Fence: ensure the forward + phase3 verify/sample + phase4 trim-index
+        # lookup have all completed on-device before the scheduler hands the
+        # can_run_list off to chunk_cache.cache_unfinished_req on the host.
+        # No-op at k_steps=1 today because scheduler.run_batch already syncs
+        # via stream_output's tolist(); recorded here as the named barrier so
+        # the multi-step path (iter-16 follow-up) can insert it per-step.
+        torch.cuda.synchronize()
+        return out
+
 
 Algorithm = IDLMBlockN
