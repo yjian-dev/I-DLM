@@ -853,6 +853,9 @@ class IDLMBlockN(DllmAlgorithm):
         else:
             all_kv_indices = None
 
+        if self._timing_enabled:
+            _t_4a_end = time.perf_counter()
+
         # ── Step 4: Assemble outputs ──────────────────────────────
         next_token_ids_list = []
         kv_offset = 0
@@ -883,6 +886,9 @@ class IDLMBlockN(DllmAlgorithm):
                 _all_saved = full_logits[_idx_t].detach().clone()
                 for k, bid in enumerate(_logit_save_bids):
                     _saved_logits[bid] = _all_saved[k]
+
+        if self._timing_enabled:
+            _t_4b_end = time.perf_counter()
 
         for bid in range(batch_size):
             rpx = req_pool_indices_cpu[bid]
@@ -970,6 +976,9 @@ class IDLMBlockN(DllmAlgorithm):
             }
             kv_offset += tc
 
+        if self._timing_enabled:
+            _t_4c_end = time.perf_counter()
+
         # Debug logging for single request
         if batch_size == 1 and not is_prefill[0]:
             rpx0 = req_pool_indices_cpu[0]
@@ -985,6 +994,9 @@ class IDLMBlockN(DllmAlgorithm):
                 f"next: pend={n_pend} specs={n_specs[:3]}..."
             )
 
+        if self._timing_enabled:
+            _t_4d_end = time.perf_counter()
+
         # Stats + optional timing
         self._stats["total_forwards"] += 1
         self._stats["total_tokens"] += sum(len(t) for t in next_token_ids_list)
@@ -994,6 +1006,17 @@ class IDLMBlockN(DllmAlgorithm):
             self._timing["phase2_forward"] += (_t_phase2_end - _t_phase1_end)
             self._timing["phase3_verify_sample"] += (_t_phase3_end - _t_phase2_end)
             self._timing["phase4_trim_assemble"] += (_t_run_end - _t_phase3_end)
+            # Sub-phase breakdown for trim_assemble (4a..4e)
+            self._timing.setdefault("p4a_kvtrim", 0.0)
+            self._timing.setdefault("p4b_logitsave", 0.0)
+            self._timing.setdefault("p4c_assembly", 0.0)
+            self._timing.setdefault("p4d_debuglog", 0.0)
+            self._timing.setdefault("p4e_stats", 0.0)
+            self._timing["p4a_kvtrim"] += (_t_4a_end - _t_phase3_end)
+            self._timing["p4b_logitsave"] += (_t_4b_end - _t_4a_end)
+            self._timing["p4c_assembly"] += (_t_4c_end - _t_4b_end)
+            self._timing["p4d_debuglog"] += (_t_4d_end - _t_4c_end)
+            self._timing["p4e_stats"] += (_t_run_end - _t_4d_end)
             # Micro-timing for verify_sample breakdown
             self._timing.setdefault("vs_verify_gpu", 0.0)
             self._timing.setdefault("vs_sample_gpu", 0.0)
@@ -1023,11 +1046,20 @@ class IDLMBlockN(DllmAlgorithm):
                         f" sample_gpu={t['vs_sample_gpu']/tc*1000:.2f}"
                         f" sync={t['vs_sync']/tc*1000:.2f}]"
                     )
+                p4_detail = ""
+                if t.get("p4a_kvtrim") is not None:
+                    p4_detail = (
+                        f" [4a_kvtrim={t['p4a_kvtrim']/tc*1000:.2f}"
+                        f" 4b_logit={t['p4b_logitsave']/tc*1000:.2f}"
+                        f" 4c_asm={t['p4c_assembly']/tc*1000:.2f}"
+                        f" 4d_log={t['p4d_debuglog']/tc*1000:.2f}"
+                        f" 4e_stats={t['p4e_stats']/tc*1000:.2f}]"
+                    )
                 timing_str = (
                     f" timing(ms): classify={t['phase1_classify']/tc*1000:.2f} "
                     f"forward={t['phase2_forward']/tc*1000:.2f} "
                     f"verify_sample={t['phase3_verify_sample']/tc*1000:.2f}{vs_detail} "
-                    f"trim_assemble={t['phase4_trim_assemble']/tc*1000:.2f}"
+                    f"trim_assemble={t['phase4_trim_assemble']/tc*1000:.2f}{p4_detail}"
                 )
             logger.info(
                 f"[IDLMBlockN] N={self.gen_block_size}, fwd={n}, bs={batch_size}, "
