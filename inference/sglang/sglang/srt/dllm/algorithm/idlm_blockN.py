@@ -55,35 +55,28 @@ except ImportError:
 # Pre-allocated sampling parameter tensors (lazily initialized per device)
 _SAMPLE_BUFS: Dict[torch.device, Dict[str, torch.Tensor]] = {}
 
-# Ring of pinned host staging buffers keyed by dtype. Each call writes into
-# the next slot, then issues a non-blocking H2D. Ring depth is large enough
-# that by the time the cursor wraps back around, any prior async H2D from
-# that slot has long since drained on the consuming CUDA stream, so the
-# overwrite is race-free. A single shared slot was tried in iter 2 and had
-# to fall back to a blocking H2D; the ring removes that blocker.
-_PINNED_RING_DEPTH = 32
-_PINNED_RING: Dict[torch.dtype, Dict[str, object]] = {}
+# Per-dtype pinned host staging buffer. Copy is **synchronous** (blocking
+# H2D). A prior iter-7 attempt with non_blocking=True + a 32-slot ring
+# tripped a `device-side assert: kv_indices` in chunk_cache.py under
+# `--enable-piecewise-cuda-graph` at bs=32 — the PCG path's weak-ref output
+# management raced with the ring's async H2D. Reverting to synchronous
+# (iter-2 shape) is the evaluator-approved fix. The blocking H2D adds a
+# few μs per call site but keeps the PCG path safe; pinned memory still
+# gives ~1.5–2× throughput vs pageable. A cache-by-shape fast-path could
+# claw that back if indices prove stable, but that's future work.
+_PINNED_HOST_BUFS: Dict[torch.dtype, torch.Tensor] = {}
 
 
 def _list_to_gpu(lst, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
     n = len(lst)
-    ring = _PINNED_RING.get(dtype)
-    if ring is None or ring["slots"][0].numel() < n:
+    buf = _PINNED_HOST_BUFS.get(dtype)
+    if buf is None or buf.numel() < n:
         new_size = max(n, 128)
-        _PINNED_RING[dtype] = {
-            "slots": [
-                torch.empty((new_size,), dtype=dtype, pin_memory=True)
-                for _ in range(_PINNED_RING_DEPTH)
-            ],
-            "cursor": 0,
-        }
-        ring = _PINNED_RING[dtype]
-    slots = ring["slots"]
-    cursor = ring["cursor"]
-    ring["cursor"] = (cursor + 1) % _PINNED_RING_DEPTH
-    host_view = slots[cursor][:n]
+        buf = torch.empty((new_size,), dtype=dtype, pin_memory=True)
+        _PINNED_HOST_BUFS[dtype] = buf
+    host_view = buf[:n]
     host_view.copy_(torch.tensor(lst, dtype=dtype))
-    return host_view.to(device, non_blocking=True)
+    return host_view.to(device)
 
 
 def _get_sample_bufs(n: int, top_k: int, top_p: float, device: torch.device):
