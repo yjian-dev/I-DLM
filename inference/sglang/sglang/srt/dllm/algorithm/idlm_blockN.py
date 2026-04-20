@@ -712,13 +712,22 @@ class IDLMBlockN(DllmAlgorithm):
                 _t_vs_after_verify = time.perf_counter()
                 _t_vs_after_sample = time.perf_counter()
         else:
-            # ── Non-greedy path: separate verify + sample ──
+            # ── Non-greedy path: combined gather + verify + sample ──
+            # Iter-15 (iter-11 session): fuse verify + sample gather into a
+            # single indexed read from full_logits, mirroring the greedy-path
+            # pattern at line ~688. Previously the non-greedy path issued two
+            # separate CUDA index_select kernels (one for verify rows, one for
+            # sample rows) plus two _indices_to_gpu cache lookups per forward.
+            # Combining saves ~10 μs/forward of CPU enqueue + 1 kernel launch.
+            # Row-slicing the contiguous [verify_count+sample_count, V] tensor
+            # yields contiguous views — no extra copy on the verify/sample
+            # downstream path. fused_spec_verify_from_logits re-checks
+            # .is_contiguous() and is a no-op on the view.
+            all_gather_idx = []
+            all_spec_vals = []
+            all_draft_prob_list = []
             if self.use_spec_verify and verify_bids:
                 nv = len(verify_bids)
-
-                all_gather_idx = []
-                all_spec_vals = []
-                all_draft_prob_list = []
                 _need_draft_probs = (
                     self.temperature > 0
                     and not self.fast_verify
@@ -731,12 +740,20 @@ class IDLMBlockN(DllmAlgorithm):
                         if _need_draft_probs:
                             all_draft_prob_list.append(old_draft_probs[bid][si])
 
-                # Iter-13: all_gather_idx is positional (base + si), stable
-                # at steady-state bs=1. all_spec_vals is data-dependent token
-                # IDs (varies every forward) — keep on uncached _list_to_gpu.
-                all_clean_logits = full_logits[
-                    _indices_to_gpu(all_gather_idx, torch.long, device)
+            verify_count = len(all_gather_idx)
+            combined_indices = all_gather_idx + sample_logit_indices
+            combined_logits = None
+            if combined_indices:
+                # Iter-13: combined_indices is positional at steady-state bs=1
+                # (base+si offsets for verify, fixed-stride sample offsets) —
+                # cacheable in _indices_to_gpu. all_spec_vals (data-dependent
+                # token IDs) stays on the uncached _list_to_gpu path.
+                combined_logits = full_logits[
+                    _indices_to_gpu(combined_indices, torch.long, device)
                 ]
+
+            if self.use_spec_verify and verify_bids:
+                all_clean_logits = combined_logits[:verify_count]
                 all_spec_vals_t = _list_to_gpu(
                     all_spec_vals, torch.long, device
                 )
@@ -824,12 +841,13 @@ class IDLMBlockN(DllmAlgorithm):
 
             # Speculative sampling for ALL verify + cold bids (before knowing verify results)
             if sample_logit_indices:
-                # Iter-13: sample_logit_indices is positional — indices into
-                # full_logits constructed from base_offsets + fixed offsets,
-                # stable at steady-state bs=1 decode. Cached path.
-                all_sample_logits = full_logits[
-                    _indices_to_gpu(sample_logit_indices, torch.long, device)
-                ]
+                # Iter-15: slice-view of the combined gather done above; no
+                # separate CUDA index_select kernel needed. combined_logits
+                # was built from (verify positions + sample positions), so
+                # combined_logits[verify_count:] is exactly the [sample, V]
+                # block that the old full_logits[_indices_to_gpu(...)] read.
+                # Row-slicing a contiguous tensor yields a contiguous view.
+                all_sample_logits = combined_logits[verify_count:]
 
                 if self.temperature > 0:
                     # Split: sample only CLEAN positions (expensive top_k/top_p),
