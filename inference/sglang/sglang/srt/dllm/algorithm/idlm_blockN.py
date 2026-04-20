@@ -1270,22 +1270,24 @@ class IDLMBlockN(DllmAlgorithm):
         # check from iter-7 (chunk_cache.cache_unfinished_req).
         if k_steps < 1:
             raise ValueError(f"run_block: k_steps must be >= 1, got {k_steps}")
-        if k_steps > 1:
-            raise NotImplementedError(
-                "run_block: multi-step folding (k_steps>1) requires a live "
-                "torch.cuda.synchronize() fence validation against the iter-7 "
-                "chunk_cache kv_indices race. Land the scheduler wiring + "
-                "regression sweep in a follow-on iteration."
-            )
-        out = self.run(model_runner, forward_batch, overlap_fn=overlap_fn)
-        # Fence: ensure the forward + phase3 verify/sample + phase4 trim-index
-        # lookup have all completed on-device before the scheduler hands the
-        # can_run_list off to chunk_cache.cache_unfinished_req on the host.
-        # No-op at k_steps=1 today because scheduler.run_batch already syncs
-        # via stream_output's tolist(); recorded here as the named barrier so
-        # the multi-step path (iter-16 follow-up) can insert it per-step.
-        torch.cuda.synchronize()
-        return out
+        if k_steps == 1:
+            # True no-op wrapper: do NOT insert torch.cuda.synchronize() here —
+            # an unconditional fence per forward would regress absolute
+            # throughput (iter-2 canonical relies on deferred-tolist overlap).
+            # The sync fence lives in the k_steps>1 path where it is
+            # load-bearing for the iter-7 kv_indices race mitigation.
+            return self.run(model_runner, forward_batch, overlap_fn=overlap_fn)
+        raise NotImplementedError(
+            "run_block: multi-step folding (k_steps>1) requires live TP=4 "
+            "regression validation of (a) the iter-7 chunk_cache kv_indices "
+            "race (torch.cuda.synchronize() before KV-trim) and (b) "
+            "between-forward scheduler work (filter_batch, "
+            "_inline_absorb_new_requests, prepare_for_dllm_decode, "
+            "_process_dllm_critical_inline) that currently runs per-step in "
+            "scheduler._dllm_decode_loop. Folding requires moving that work "
+            "into run_block or proving it is safe to defer. Blocked on "
+            "tenant-GPU availability for live TP=4 boot."
+        )
 
 
 Algorithm = IDLMBlockN
