@@ -502,17 +502,25 @@ class IDLMBlockN(DllmAlgorithm):
                             t0_tokens.append(self.mask_id)
                 case_types.append('C')
 
-        # Batched pre-forward sampling for cold start t0
+        # Batched pre-forward sampling for cold start t0.
+        # GPU-only path: scatter sampled tokens into input_ids via index_copy_
+        # (no per-scalar H2D loop) and defer the GPU→CPU sync until AFTER
+        # model_runner.forward() is enqueued — the sync then overlaps with the
+        # forward kernels instead of blocking CPU between phase1 and phase2.
+        _pending_sampled_gpu = None
         if pre_sample_logits:
-            sampled, _ = _batched_sample(
+            _pending_sampled_gpu = _batched_sample(
                 torch.stack(pre_sample_logits),
                 self.temperature, self.top_k, self.top_p,
+            )[0]
+            _pre_sample_dst = _list_to_gpu(
+                [base_offsets[b] for b in pre_sample_bids],
+                torch.long, device,
             )
-            sampled_cpu = sampled.tolist()
-            for i, bid in enumerate(pre_sample_bids):
-                tok = sampled_cpu[i]
-                forward_batch.input_ids[base_offsets[bid]] = tok
-                t0_tokens[bid] = tok
+            forward_batch.input_ids.index_copy_(
+                0, _pre_sample_dst,
+                _pending_sampled_gpu.to(forward_batch.input_ids.dtype),
+            )
 
         if self._timing_enabled:
             _t_phase1_end = time.perf_counter()
@@ -527,6 +535,14 @@ class IDLMBlockN(DllmAlgorithm):
         forward_batch.dllm_force_causal = True
         out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
         forward_batch.dllm_force_causal = False
+
+        # Resolve deferred t0 tokens from cold-start sampling now that forward
+        # is enqueued. The .tolist() sync here overlaps with the forward's
+        # GEMM/attention kernels instead of blocking between phase1 and phase2.
+        if _pending_sampled_gpu is not None:
+            _t0_list = _pending_sampled_gpu.tolist()
+            for _i, _bid in enumerate(pre_sample_bids):
+                t0_tokens[_bid] = _t0_list[_i]
 
         # ── Overlap window: GPU is still computing, run CPU callback ──
         if overlap_fn is not None:
