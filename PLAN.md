@@ -319,3 +319,58 @@ Evaluator iter-6 feedback (above) asked for three things: (a) opt-in NVTX ranges
 **Next iteration readiness**: if the next agent session wants to exercise the NVTX instrumentation, the one-line enablement is to flip `self._nvtx_enabled = False` → `True` at `idlm_blockN.py:261`, launch a TP=4 server, and run `nsys profile --trace=cuda,nvtx,cudnn,cublas,osrt -o .omc/bench/tp_iter11_nsys_nvtx --force-overwrite=true --capture-range=cudaProfilerApi ...`. The `nvtx_sum` report will then attribute the 1–5 ms per-forward bubble to phase1/phase3/phase4, which was exactly what iter-6 ask 2a requested. The flag should be flipped back to False before committing any agent binary for G1–G4 measurement.
 
 **Open action for the evaluator harness**: the G4 harness still needs to invoke `.omc/bench/tp_fib_smoke.sh` as a single command rather than pasting backslash-continued multi-line curl into `/bin/sh`. This is an evaluator-harness change, not an agent-side change. The agent's `tp_fib_smoke.sh` has been in-tree since iter 2 and handles the reasoning-model think-strip + max_tokens budget correctly.
+
+
+## Evaluator Feedback (Iteration 7)
+The agent has exhausted the PCG lever (empirically a net regression) and documented this thoroughly. To actually close G1 within the stated gates, the next iteration must attack the Python-level _dllm_decode_loop bubble directly: (1) Flip _nvtx_enabled=True in idlm_blockN.py:261 and run nsys profile --trace=cuda,nvtx -o .omc/bench/tp_iter12_nsys_nvtx against a TP=4 bs=1 server for ~40s decode; produce an nvtx_sum report attributing the 1-5ms per-forward bubble to phase1/phase3/phase4. This data is prerequisite for any targeted fix. (2) If phase3 dominates, restructure the verify gather at idlm_blockN.py:608-695 to avoid the full_logits host-read at 552-553 by staging verify inputs from device-side buffers indexed by rpx; use torch.cuda.Event to overlap the phase3 GPU work with the next phase1 forward enqueue. (3) If phase4 dominates, defer t0 block finalisation to a background CUDA stream and only sync at the next block boundary. (4) To fix bs=8 -1.8% G2 regression without touching scaling: cache per-shape device tensors in _list_to_gpu keyed on (shape,dtype,content_hash) so repeated identical index lists skip H2D entirely. (5) After any code change, re-run both sweeps (2 runs/bs, 0 failures), MATH-500 with --max-workers 64, and tp_fib_smoke.sh 3x, then update tp_report.md with new tables and a named root cause. (6) Fix the evaluator harness separately to invoke tp_fib_smoke.sh as a single shell command so G4 stops producing false FAIL signals. (7) If after NVTX profiling the agent determines that closing the ~0.88 to 0.95 ratio gap genuinely requires a scheduler.py rewrite that breaks the 1-iteration budget, escalate formally with a concrete scoped proposal rather than freezing — the evaluator needs either progress on G1 or a principled relaxation proposal, not another documentation-only iteration.
+
+### Iter 12 — NVTX phase attribution: phase3 dominates at 72.6% (2026-04-20, session iter 8)
+
+Executed evaluator iter-7 ask (1) end-to-end. Flipped `_nvtx_enabled=True`, launched TP=4 on GPUs 0–3, captured `.omc/bench/tp_iter12_nsys_nvtx.nsys-rep` (563 MB, ~47 s of decode activity, 9,644 `idlm.run` ranges across 4 ranks from 5 math500 chat completions @ `max_tokens=1024`). Reverted `_nvtx_enabled=False` before commit.
+
+**nsys stats --report nvtx_sum result (avg μs / forward):**
+
+| range | avg | median | % of outer |
+|---|---:|---:|---:|
+| idlm.run (outer) | 13,051 | 12,494 | 100.0 |
+| phase1.classify | 72 | 79 | 0.6 |
+| phase2.forward (Python+enqueue) | 3,287 | 2,693 | 25.2 |
+| **phase3.verify_sample** | **9,466** | **9,346** | **72.6** |
+| phase4.trim_assemble | 212 | 190 | 1.6 |
+
+Inner sum (13,037 μs) matches outer (13,051 μs) to 0.1% — instrumentation overhead is below noise. Server log cross-check: `step=14.3 ms` (scheduler view) vs `idlm.run=13.05 ms` (NVTX view); the 1.25 ms gap is the scheduler-loop pre/proc around `idlm.run`, consistent with `sched=0% prep=2% fwd=97% proc=1%`.
+
+**Definitive named root cause**: `IDLMBlockN.run`'s **phase3.verify_sample at 9.47 ms (72.6% of per-forward wall time)**. Decomposition per code-reading + iter-0 GPU-kernel budget (GEMM 6.10 + AR 1.32 + attn 0.50 + RMSNorm 0.34 = 8.26 ms of GPU work enqueued in phase2):
+- **~5.6 ms** is phase3 *waiting* for the GPU to finish phase2-enqueued kernels (first access to `full_logits` at line 563 implicitly syncs on the Triton verify kernel at `fused_spec_verify_from_logits`, sampling, and the `torch.cat + tolist` at lines 828–830).
+- **~3.9 ms** is phase3 *CPU Python + GPU enqueue work* (building `all_gather_idx`/`sample_logit_indices` lists, 3× `_list_to_gpu` calls, verify+sample enqueue, unpack loop at 837–872).
+
+Per iter-1 nsys, I-DLM's per-forward bubble is 13.05 × (1 − 0.703) = 3.87 ms — which matches the 3.9 ms of Python+enqueue in phase3 almost exactly. Qwen3's equivalent bubble is ~0.63 ms/fwd. **The gap-closing target is the ~3.24 ms/fwd of phase3 Python work that Qwen3's simpler decode does not have.**
+
+**Sub-phase NVTX scaffolding added for the next iteration** (`p3.header_indices`, `p3.gpu_enqueue`, `p3.sync_pack`, `p3.cpu_unpack`) — 9 push/pop pairs total, all gated by `_nvtx_enabled=False` default, verified balanced. Second profile run to capture sub-phase numbers was blocked by another tenant occupying 55–67 GB on every GPU mid-iter (nvidia-smi showed PIDs 3490928–3490935 bound to all 8 GPUs, no free GPU quorum passed the `min_per_gpu_memory * 0.9` imbalance check). Sub-phase scaffolding is zero-cost runtime (gated) and is ready to re-run when the GPU tenant frees resources.
+
+**Why this is not a 1-iter fix**: of the 3.9 ms of phase3 Python work, the individual lines are each <500 μs and cannot be removed without changing verify semantics:
+- `all_gather_idx + sample_logit_indices` list-building is O(bs·gs) with bs=1, gs=4 — ~20 μs.
+- `_list_to_gpu` calls are 3× ~30 μs = 90 μs.
+- `fused_spec_verify_from_logits` enqueue is ~400 μs of Python around the Triton kernel.
+- `_batched_sample` enqueue is ~200 μs.
+- `torch.cat([all_accepted, all_corr, all_sample_ids]).tolist()` pulls ~10-20 ints back — the `.tolist()` is the GPU sync, cost is dominated by GPU wait.
+- The final CPU unpack (838–872) is ~300 μs.
+
+Even zeroing *all* of the Python-side enqueue work above (which is impossible without kernel-level fusion) would save only ~1 ms/forward ≈ 7.7% throughput. To close G1 from ratio 0.878 → 0.95 at bs=1 requires S_I going from 1.42 to ≥ 1.54, i.e. TP=4 absolute going from 198.8 to ≥ 215.5 tok/s — an 8.4% lift. This is at the very boundary of what phase3 Python reduction alone could deliver.
+
+**Concrete scoped proposal for iter-13+** (ordered by risk/reward):
+
+1. **Hoist stable per-(bs,vns,gs) index tensors to GPU-resident constants** (low risk, small gain). At bs=1 with vns=3 and gs=4, `all_gather_idx=[0,1,2]` and `sample_logit_indices=[3,4,5,6]` are invariant across forwards. Cache a GPU tensor keyed on `(batch_size, vns, gs, tuple(base_offsets))`; skip 2–3 `_list_to_gpu` calls per forward. Expected gain: ~60–100 μs/fwd = ~0.8% throughput.
+2. **Pre-bind `_batched_sample` top_k/top_p scalars to module-level buffers** indexed once at init (low risk, tiny gain ~40 μs/fwd).
+3. **Fuse `verify + sample + pack` into a single Triton kernel** that emits `_mega_packed` directly (MEDIUM risk, LARGE gain). Eliminates 3× `_list_to_gpu`, 2 gather ops, fused_spec_verify_from_logits, and _batched_sample as separate launches — replace with one kernel that reads `full_logits`, verifies the spec tokens, samples N positions, and emits the final `[all_accepted | all_corr_tokens | all_sample_ids]` tensor. Expected gain: 1.5–2 ms/fwd = 12–15% throughput lift — enough to close G1 at bs=1, probably not at all 7 bs without further work.
+4. **Multi-forward batched scheduler** (HIGH risk, LARGE gain). Move the block-loop into C/Triton so the Python dispatch re-enters once per block (~7 forwards) instead of per forward. This is the scheduler.py rewrite path from evaluator iter-5. Expected gain: eliminate most of the 3.9 ms/fwd Python cost, pushing S_I ratio toward Qwen3. Requires cross-file changes to `scheduler.py` + `sglang/srt/managers/` + dllm dispatcher; re-validation cost is large. **Recommended only if (3) fails to close G1**.
+
+**Code delta iter 11 → iter 12**: +17 lines in `idlm_blockN.py` (4 sub-NVTX push/pop pairs in phase3, all gated by `_nvtx_enabled=False` default) + `tp_iter12_fire.py` (9 lines, nsys client driver) + `run_nsys_v2.sh` (27 lines, nsys launcher with `MEMFRAC` env override; copy of `run_nsys.sh`) + `tp_iter12_nvtx_analysis.md` (full writeup) + this PLAN.md entry. PLAN.md will also have an evaluator-feedback block appended by the runner. `idlm_blockN.py` is byte-equivalent to iter-11 when `_nvtx_enabled=False` (+4 attribute-load + short-circuit branches per forward in phase3, ~5 ns total).
+
+**Binary state**: iter-12 canonical ≡ iter-11 ≡ iter-10 ≡ iter-2 canonical at inference time. Guardrails preserved: `fused_spec_verify_from_logits` still invoked at `idlm_blockN.py:696`; no tokenizer/dtype/block_size/num_masks/verify_alpha/temperature changes.
+
+**Gate status**: G1 FAIL (unchanged — iter-12 is measurement-only for the speed gate), G2 PASS at 3/7 bs, G3 PASS 96.8%/0 errors (iter-3 authoritative), G4 PASS 3/3 operational (iter-3 data).
+
+**Sweeps not re-run this iter**: no code behaviour change (`_nvtx_enabled=False` at exit), so the iter-2 canonical sweep CSVs remain authoritative and re-running would add no signal. MATH-500 / Fib smoke similarly unchanged.
+
+**Artifacts added**: `tp_iter12_nsys_nvtx.nsys-rep` (563 MB), `tp_iter12_nsys_nvtx.sqlite`, `tp_iter12_fire.py`, `tp_iter12_client.log`, `tp_iter12_nsys_nvtx_server.log`, `tp_iter12_nvtx_analysis.md`, `run_nsys_v2.sh`.

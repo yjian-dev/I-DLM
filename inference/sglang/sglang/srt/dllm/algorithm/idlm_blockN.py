@@ -568,6 +568,7 @@ class IDLMBlockN(DllmAlgorithm):
         if self._nvtx_enabled:
             torch.cuda.nvtx.range_pop()  # phase2.forward
             torch.cuda.nvtx.range_push("phase3.verify_sample")
+            torch.cuda.nvtx.range_push("p3.header_indices")
 
         # Phase 3: Batched post-forward — verify + sample + trim
         # seq_lens_cpu already computed above (combined tolist with req_pool_indices)
@@ -626,6 +627,9 @@ class IDLMBlockN(DllmAlgorithm):
         draft_probs_all = None
         if self._timing_enabled:
             _t_vs_start = time.perf_counter()
+        if self._nvtx_enabled:
+            torch.cuda.nvtx.range_pop()  # p3.header_indices
+            torch.cuda.nvtx.range_push("p3.gpu_enqueue")
 
         # ── Fused greedy path: single gather + argmax for verify+sample ──
         if self.temperature <= 0 and not self.fast_verify:
@@ -813,6 +817,9 @@ class IDLMBlockN(DllmAlgorithm):
             if self._timing_enabled:
                 _t_vs_after_sample = time.perf_counter()
 
+        if self._nvtx_enabled:
+            torch.cuda.nvtx.range_pop()  # p3.gpu_enqueue
+            torch.cuda.nvtx.range_push("p3.sync_pack")
         # --- Single GPU→CPU sync: pack everything ---
         gpu_parts = []
         verify_len = 0
@@ -833,6 +840,9 @@ class IDLMBlockN(DllmAlgorithm):
 
         if self._timing_enabled:
             _t_vs_after_sync = time.perf_counter()
+        if self._nvtx_enabled:
+            torch.cuda.nvtx.range_pop()  # p3.sync_pack
+            torch.cuda.nvtx.range_push("p3.cpu_unpack")
 
         # --- CPU unpack ---
         if verify_len > 0:
@@ -874,6 +884,7 @@ class IDLMBlockN(DllmAlgorithm):
         if self._timing_enabled:
             _t_phase3_end = time.perf_counter()
         if self._nvtx_enabled:
+            torch.cuda.nvtx.range_pop()  # p3.cpu_unpack
             torch.cuda.nvtx.range_pop()  # phase3.verify_sample
             torch.cuda.nvtx.range_push("phase4.trim_assemble")
 
