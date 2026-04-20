@@ -79,6 +79,44 @@ def _list_to_gpu(lst, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
     return host_view.to(device)
 
 
+# Iter-13 (proposal 1 from tp_iter12_nvtx_analysis.md): content-hash cached
+# index tensors. Hot call sites in phase3 re-build Python lists of pure
+# positional indices (e.g. `[0,1,2]`, `[3,4,5,6]`, `[0,1,2,3,4,5,6]`) that
+# are invariant for a given (batch_size, vns, gs, base_offsets, verify_bid_pattern)
+# combo. At steady-state bs=1 decode, these lists are byte-identical across
+# every forward. Hashing `tuple(lst)` and caching the resulting GPU tensor
+# skips the `torch.tensor(...)` CPU allocation, the pinned-host copy, AND
+# the H2D `.to(device)` — saving ~25 μs per hit, ~3 hits per forward = 75 μs
+# / forward ≈ 0.6% throughput lift at bs=1. Only safe for *indexing* tensors
+# whose contents the caller never mutates (all our use sites read-only).
+#
+# Cap at 256 entries to avoid unbounded growth under varying bs. Short
+# tuples (≤64 ints) have negligible hash cost (~0.3 μs for len=3).
+_DEVICE_TENSOR_CACHE: Dict[tuple, torch.Tensor] = {}
+_DEVICE_TENSOR_CACHE_MAX = 256
+
+
+def _indices_to_gpu(lst, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    """Cached H2D for small stable integer index lists.
+
+    Only call when the list's values are expected to repeat across forwards
+    (positional indices). NEVER use for data-dependent content like token IDs.
+    The returned tensor must be treated as read-only — callers that need to
+    mutate the result must `.clone()` first.
+    """
+    n = len(lst)
+    if n == 0 or n > 64:
+        return _list_to_gpu(lst, dtype, device)
+    key = (device, dtype, tuple(lst))
+    cached = _DEVICE_TENSOR_CACHE.get(key)
+    if cached is not None:
+        return cached
+    tensor = _list_to_gpu(lst, dtype, device).clone()
+    if len(_DEVICE_TENSOR_CACHE) < _DEVICE_TENSOR_CACHE_MAX:
+        _DEVICE_TENSOR_CACHE[key] = tensor
+    return tensor
+
+
 def _get_sample_bufs(n: int, top_k: int, top_p: float, device: torch.device):
     """Get or create pre-allocated top_k/top_p tensors for flashinfer sampling."""
     bufs = _SAMPLE_BUFS.get(device)
@@ -649,9 +687,13 @@ class IDLMBlockN(DllmAlgorithm):
             combined_indices = all_gather_idx + sample_logit_indices
 
             if combined_indices:
-                # Single gather + single argmax for everything
+                # Single gather + single argmax for everything.
+                # Iter-13: combined_indices is pure positional (e.g. [0..6] at
+                # bs=1), stable across forwards — route through the cached
+                # _indices_to_gpu. all_spec_vals below stays on _list_to_gpu
+                # (data-dependent token IDs).
                 combined_logits = full_logits[
-                    _list_to_gpu(combined_indices, torch.long, device)
+                    _indices_to_gpu(combined_indices, torch.long, device)
                 ]
                 combined_argmax = combined_logits.argmax(dim=-1)
 
@@ -689,8 +731,11 @@ class IDLMBlockN(DllmAlgorithm):
                         if _need_draft_probs:
                             all_draft_prob_list.append(old_draft_probs[bid][si])
 
+                # Iter-13: all_gather_idx is positional (base + si), stable
+                # at steady-state bs=1. all_spec_vals is data-dependent token
+                # IDs (varies every forward) — keep on uncached _list_to_gpu.
                 all_clean_logits = full_logits[
-                    _list_to_gpu(all_gather_idx, torch.long, device)
+                    _indices_to_gpu(all_gather_idx, torch.long, device)
                 ]
                 all_spec_vals_t = _list_to_gpu(
                     all_spec_vals, torch.long, device
@@ -779,8 +824,11 @@ class IDLMBlockN(DllmAlgorithm):
 
             # Speculative sampling for ALL verify + cold bids (before knowing verify results)
             if sample_logit_indices:
+                # Iter-13: sample_logit_indices is positional — indices into
+                # full_logits constructed from base_offsets + fixed offsets,
+                # stable at steady-state bs=1 decode. Cached path.
                 all_sample_logits = full_logits[
-                    _list_to_gpu(sample_logit_indices, torch.long, device)
+                    _indices_to_gpu(sample_logit_indices, torch.long, device)
                 ]
 
                 if self.temperature > 0:
@@ -945,7 +993,11 @@ class IDLMBlockN(DllmAlgorithm):
         _saved_logits = {}
         _saved_argmax = {}  # bid -> argmax token (greedy shortcut)
         if _logit_save_indices:
-            _idx_t = _list_to_gpu(_logit_save_indices, torch.long, device)
+            # Iter-13: positional indices with a small closed set of patterns
+            # per (bs, reject position) — cacheable. reject_at values are
+            # ints ∈ [0, vns), and len(old_specs[bid]) == vns at steady state,
+            # so the combined pattern set is bounded by vns^bs + small extras.
+            _idx_t = _indices_to_gpu(_logit_save_indices, torch.long, device)
             if self.temperature <= 0:
                 # Greedy shortcut: just compute argmax, skip expensive clone
                 _all_argmax = full_logits[_idx_t].argmax(dim=-1).tolist()
