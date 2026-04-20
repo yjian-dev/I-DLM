@@ -751,15 +751,24 @@ class PiecewiseCudaGraphRunner:
                         **kwargs,
                     )
                 if isinstance(output, LogitsProcessorOutput):
+                    # dllm algorithms populate `full_logits` and leave
+                    # `next_token_logits` as None; slice whichever exists so
+                    # the dllm decode path is accepted by piecewise replay.
+                    next_tok = (
+                        output.next_token_logits[: self.raw_num_tokens]
+                        if output.next_token_logits is not None
+                        else None
+                    )
+                    full = getattr(output, "full_logits", None)
+                    full = full[: self.raw_num_tokens] if full is not None else None
                     return LogitsProcessorOutput(
-                        next_token_logits=output.next_token_logits[
-                            : self.raw_num_tokens
-                        ],
+                        next_token_logits=next_tok,
                         hidden_states=(
                             output.hidden_states[: self.raw_num_tokens]
                             if output.hidden_states is not None
                             else None
                         ),
+                        full_logits=full,
                     )
                 elif isinstance(output, EmbeddingPoolerOutput):
                     return output
