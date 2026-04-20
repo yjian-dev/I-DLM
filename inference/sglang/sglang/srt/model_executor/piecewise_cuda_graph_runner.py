@@ -271,6 +271,17 @@ class PiecewiseCudaGraphRunner:
         # Set graph pool id globally to be able to use symmetric memory
         set_graph_pool_id(get_global_graph_memory_pool())
 
+        # Flavours to pre-compile + capture. The dllm dispatcher
+        # (`--dllm-algorithm`) emits batches with forward_mode=DLLM_EXTEND in
+        # real decode, while the stock sglang warmup uses EXTEND. If we only
+        # warm EXTEND, the first real DLLM_EXTEND batch forces a torch._dynamo
+        # recompile inside the capture-stream context and crashes at the
+        # `PCG capture stream is not set` assert. Warming both flavours puts
+        # two entries into dynamo's guard cache so replay hits a cached graph.
+        self.capture_flavours = [ForwardMode.EXTEND]
+        if getattr(self.model_runner.server_args, "dllm_algorithm", None):
+            self.capture_flavours.append(ForwardMode.DLLM_EXTEND)
+
         with enable_piecewise_cuda_graph():
             language_model = getattr(
                 self.model_runner.model, "language_model", self.model_runner.model
@@ -297,7 +308,10 @@ class PiecewiseCudaGraphRunner:
                             compile_range.set_description(
                                 f"Compiling num tokens ({num_tokens=})"
                             )
-                        self.warmup_torch_compile(num_tokens=num_tokens)
+                        for flavour in self.capture_flavours:
+                            self.warmup_torch_compile(
+                                num_tokens=num_tokens, forward_mode=flavour
+                            )
 
                 set_global_graph_memory_pool(self.device_module.graph_pool_handle())
                 set_graph_pool_id(get_global_graph_memory_pool())
@@ -314,8 +328,18 @@ class PiecewiseCudaGraphRunner:
 
         self.raw_num_tokens = 0
 
-    def warmup_torch_compile(self, num_tokens: int):
-        """Warmup the model with a simple forward pass before CUDA graph capture."""
+    def warmup_torch_compile(
+        self,
+        num_tokens: int,
+        forward_mode: ForwardMode = ForwardMode.EXTEND,
+    ):
+        """Warmup the model with a simple forward pass before CUDA graph capture.
+
+        `forward_mode` selects the dynamo guard flavour to pre-compile. For the
+        dllm (`--dllm-algorithm`) decode path, passing DLLM_EXTEND pre-warms the
+        DLLM_EXTEND branch so real decode doesn't trigger a runtime recompile
+        inside the capture-stream context.
+        """
         buffers = self.buffers
         input_ids = buffers.input_ids[:num_tokens]
         input_embeds = buffers.input_embeds[:num_tokens] if self.is_multimodal else None
@@ -346,7 +370,7 @@ class PiecewiseCudaGraphRunner:
         )
         with torch.device(self.device):
             forward_batch = ForwardBatch(
-                forward_mode=ForwardMode.EXTEND,
+                forward_mode=forward_mode,
                 batch_size=1,
                 input_ids=input_ids,
                 input_embeds=input_embeds,
@@ -383,7 +407,7 @@ class PiecewiseCudaGraphRunner:
                 spec_info=None,
                 capture_hidden_mode=CaptureHiddenMode.NULL,
                 num_token_non_padded=None,
-                global_forward_mode=ForwardMode.EXTEND,
+                global_forward_mode=forward_mode,
                 lora_ids=None,
             )
 
@@ -452,10 +476,17 @@ class PiecewiseCudaGraphRunner:
                             f"Capturing num tokens ({num_tokens=} {avail_mem=:.2f} GB)"
                         )
 
-                    with set_compiled(True):
-                        self.capture_one_batch_size(num_tokens)
+                    for flavour in self.capture_flavours:
+                        with set_compiled(True):
+                            self.capture_one_batch_size(
+                                num_tokens, forward_mode=flavour
+                            )
 
-    def capture_one_batch_size(self, num_tokens: int):
+    def capture_one_batch_size(
+        self,
+        num_tokens: int,
+        forward_mode: ForwardMode = ForwardMode.EXTEND,
+    ):
         buffers = self.buffers
         bs = 1
 
@@ -500,7 +531,7 @@ class PiecewiseCudaGraphRunner:
 
         with torch.device(self.device):
             forward_batch = ForwardBatch(
-                forward_mode=ForwardMode.EXTEND,
+                forward_mode=forward_mode,
                 batch_size=bs,
                 input_ids=input_ids,
                 input_embeds=input_embeds,
@@ -537,7 +568,7 @@ class PiecewiseCudaGraphRunner:
                 spec_info=None,
                 capture_hidden_mode=CaptureHiddenMode.NULL,
                 num_token_non_padded=None,
-                global_forward_mode=ForwardMode.EXTEND,
+                global_forward_mode=forward_mode,
                 lora_ids=None,
             )
             self.tbo_plugin.capture_one_batch_size(forward_batch, num_tokens=num_tokens)

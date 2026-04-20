@@ -167,9 +167,19 @@ class CUDAPiecewiseBackend:
                     stack.enter_context(patch("torch.cuda.empty_cache", lambda: None))
                 # mind-exploding: carefully manage the reference and memory.
                 stream = get_pcg_capture_stream()
-                assert (
-                    stream is not None
-                ), "PCG capture stream is not set, please check if runtime recompilation happened"
+                if stream is None:
+                    # Runtime recompilation happened outside the capture phase
+                    # (e.g. a real batch with a ForwardBatch flavour that was
+                    # not pre-warmed). Capturing a new CUDA graph outside the
+                    # graph_capture context is unsafe — fall back to eager for
+                    # this call so the server keeps serving instead of dying.
+                    logger.warning(
+                        "PCG runtime recompilation without capture stream "
+                        "(runtime_shape=%s); falling back to eager. Consider "
+                        "pre-warming this ForwardBatch flavour.",
+                        entry.runtime_shape,
+                    )
+                    return entry.runnable(*args)
                 with torch.cuda.graph(cudagraph, pool=self.graph_pool, stream=stream):
                     # `output` is managed by pytorch's cudagraph pool
                     output = entry.runnable(*args)
