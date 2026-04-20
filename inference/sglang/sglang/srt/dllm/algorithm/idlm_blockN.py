@@ -55,6 +55,31 @@ except ImportError:
 # Pre-allocated sampling parameter tensors (lazily initialized per device)
 _SAMPLE_BUFS: Dict[torch.device, Dict[str, torch.Tensor]] = {}
 
+# Cache of pinned host staging tensors keyed by dtype -> pinned CPU tensor.
+# Refilled per-call with the Python list contents, then asynchronously copied
+# to the GPU via non_blocking=True. Keeps the CPU side marching instead of
+# blocking per-H2D on the default stream.
+_PINNED_HOST_BUFS: Dict[torch.dtype, torch.Tensor] = {}
+
+
+def _list_to_gpu(lst, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    # Pinned-memory staging beats the default pageable H2D in `torch.tensor(...,
+    # device=cuda)`: pinned bandwidth is higher and the memcpy does not stall
+    # the launching thread on page locking. The buffer is cached and reused, so
+    # the H2D is issued synchronously — a non_blocking copy here would race the
+    # next caller that overwrites the shared pinned slice.
+    n = len(lst)
+    host = _PINNED_HOST_BUFS.get(dtype)
+    if host is None or host.numel() < n:
+        new_size = max(n, 128)
+        _PINNED_HOST_BUFS[dtype] = torch.empty(
+            (new_size,), dtype=dtype, pin_memory=True
+        )
+        host = _PINNED_HOST_BUFS[dtype]
+    host_view = host[:n]
+    host_view.copy_(torch.tensor(lst, dtype=dtype))
+    return host_view.to(device)
+
 
 def _get_sample_bufs(n: int, top_k: int, top_p: float, device: torch.device):
     """Get or create pre-allocated top_k/top_p tensors for flashinfer sampling."""
@@ -530,8 +555,8 @@ class IDLMBlockN(DllmAlgorithm):
                 # Last token position in the ragged batch for this request
                 last_idx = base_offsets[bid] + extend_lens_cpu[bid] - 1
                 prefill_logit_indices.append(last_idx)
-            prefill_idx_t = torch.tensor(
-                prefill_logit_indices, dtype=torch.long, device=device
+            prefill_idx_t = _list_to_gpu(
+                prefill_logit_indices, torch.long, device
             )
             prefill_logits = full_logits[prefill_idx_t].detach().clone()
             for k, bid in enumerate(prefill_bids):
@@ -592,15 +617,15 @@ class IDLMBlockN(DllmAlgorithm):
             if combined_indices:
                 # Single gather + single argmax for everything
                 combined_logits = full_logits[
-                    torch.tensor(combined_indices, dtype=torch.long, device=device)
+                    _list_to_gpu(combined_indices, torch.long, device)
                 ]
                 combined_argmax = combined_logits.argmax(dim=-1)
 
                 # Split results
                 if verify_count > 0:
                     all_corr_tokens_gpu = combined_argmax[:verify_count]
-                    all_spec_vals_t = torch.tensor(
-                        all_spec_vals, dtype=torch.long, device=device
+                    all_spec_vals_t = _list_to_gpu(
+                        all_spec_vals, torch.long, device
                     )
                     all_accepted_gpu = all_spec_vals_t == all_corr_tokens_gpu
 
@@ -631,10 +656,10 @@ class IDLMBlockN(DllmAlgorithm):
                             all_draft_prob_list.append(old_draft_probs[bid][si])
 
                 all_clean_logits = full_logits[
-                    torch.tensor(all_gather_idx, dtype=torch.long, device=device)
+                    _list_to_gpu(all_gather_idx, torch.long, device)
                 ]
-                all_spec_vals_t = torch.tensor(
-                    all_spec_vals, dtype=torch.long, device=device
+                all_spec_vals_t = _list_to_gpu(
+                    all_spec_vals, torch.long, device
                 )
 
                 if self.fast_verify:
@@ -721,7 +746,7 @@ class IDLMBlockN(DllmAlgorithm):
             # Speculative sampling for ALL verify + cold bids (before knowing verify results)
             if sample_logit_indices:
                 all_sample_logits = full_logits[
-                    torch.tensor(sample_logit_indices, dtype=torch.long, device=device)
+                    _list_to_gpu(sample_logit_indices, torch.long, device)
                 ]
 
                 if self.temperature > 0:
@@ -876,7 +901,7 @@ class IDLMBlockN(DllmAlgorithm):
         _saved_logits = {}
         _saved_argmax = {}  # bid -> argmax token (greedy shortcut)
         if _logit_save_indices:
-            _idx_t = torch.tensor(_logit_save_indices, dtype=torch.long, device=device)
+            _idx_t = _list_to_gpu(_logit_save_indices, torch.long, device)
             if self.temperature <= 0:
                 # Greedy shortcut: just compute argmax, skip expensive clone
                 _all_argmax = full_logits[_idx_t].argmax(dim=-1).tolist()
@@ -979,8 +1004,13 @@ class IDLMBlockN(DllmAlgorithm):
         if self._timing_enabled:
             _t_4c_end = time.perf_counter()
 
-        # Debug logging for single request
-        if batch_size == 1 and not is_prefill[0]:
+        # Debug logging for single request — gated on DEBUG so the hot bs=1
+        # decode path isn't paying the f-string + stderr-write bill per forward.
+        if (
+            batch_size == 1
+            and not is_prefill[0]
+            and logger.isEnabledFor(logging.DEBUG)
+        ):
             rpx0 = req_pool_indices_cpu[0]
             ct = case_types[0]
             out_toks = next_token_ids_list[0] if next_token_ids_list else []
@@ -988,7 +1018,7 @@ class IDLMBlockN(DllmAlgorithm):
             tc = self._kv_trim_info.get(rpx0, {}).get('trim_count', '?')
             n_pend = self._pending.get(rpx0, '∅')
             n_specs = self._spec_tokens.get(rpx0, [])
-            logger.info(
+            logger.debug(
                 f"[STEP] {ct} t0={t0_tokens[0]} "
                 f"→ out={out_toks} adv={adv} trim={tc} "
                 f"next: pend={n_pend} specs={n_specs[:3]}..."
