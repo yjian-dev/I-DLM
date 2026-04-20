@@ -415,8 +415,15 @@ class TpModelWorker(BaseTpWorker):
     ) -> GenerationBatchResult:
         import time as _time
         _t0 = _time.perf_counter()
-        logits_output, next_token_ids, can_run_cuda_graph = self.dllm_algorithm.run(
-            self.model_runner, forward_batch, overlap_fn=overlap_fn,
+        # iter-17 wire-in: route through run_block(k_steps=1) — the method is a
+        # byte-equivalent no-op wrapper at k_steps=1 (no extra sync, no extra
+        # Python frames on the hot path per inspect of idlm_blockN.run_block).
+        # Wiring the call site here makes future k_steps>1 folding a single
+        # argument flip rather than another scheduler edit. The k_steps>1 path
+        # itself is guarded by NotImplementedError until the iter-7 kv_indices
+        # race validation runs against a live TP=4 server.
+        logits_output, next_token_ids, can_run_cuda_graph = self.dllm_algorithm.run_block(
+            self.model_runner, forward_batch, k_steps=1, overlap_fn=overlap_fn,
         )
         _t1 = _time.perf_counter()
         # Track algorithm.run time for profiling
