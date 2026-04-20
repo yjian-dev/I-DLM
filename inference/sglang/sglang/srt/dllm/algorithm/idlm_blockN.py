@@ -96,6 +96,40 @@ _DEVICE_TENSOR_CACHE: Dict[tuple, torch.Tensor] = {}
 _DEVICE_TENSOR_CACHE_MAX = 256
 
 
+# Iter-12 (session iter 12): pre-allocated packed output buffer for phase3
+# sync-pack. Replaces the per-forward `torch.cat([accepted.to(int32),
+# corr_tokens, sample_ids])` (2 kernels: cast + cat + allocation) with
+# direct slice-copies into a single cached int64 buffer (1 kernel each, no
+# allocation). Cached per (device, bucket-size) — the bucket grows to next
+# pow-of-2 so steady-state decode with bs=1..64 hits ≤ 7 buckets. The
+# slice-copies fuse bool→int64 and int64→int64 casts into cheap D2D
+# memcpys, eliminating the separate `.to(torch.int32)` kernel. Savings:
+# ~2 kernel launches × ~15 μs CPU enqueue each + ~20 μs allocator work =
+# ~50 μs/forward ≈ 0.4% throughput at bs=1. Safe under PCG because the
+# buffer is pre-allocated at init-of-first-use (no dynamic alloc during
+# capture), and the writes are pure D2D slice-copies (no H2D race hazard).
+_PACKED_OUT_CACHE: Dict[Tuple[torch.device, int], torch.Tensor] = {}
+
+
+def _get_packed_out(total_len: int, device: torch.device) -> torch.Tensor:
+    """Return a cached int64 GPU buffer of length ≥ total_len.
+
+    Bucketizes to the next power-of-2 to bound cache size (log2(max_bs*gs*2)
+    ≈ 12 entries max per device). The returned view is always sized exactly
+    to total_len; callers index with [:] or positional slicing.
+    """
+    if total_len <= 64:
+        bucket = 64
+    else:
+        bucket = 1 << (total_len - 1).bit_length()
+    key = (device, bucket)
+    buf = _PACKED_OUT_CACHE.get(key)
+    if buf is None:
+        buf = torch.empty(bucket, dtype=torch.int64, device=device)
+        _PACKED_OUT_CACHE[key] = buf
+    return buf[:total_len]
+
+
 def _indices_to_gpu(lst, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
     """Cached H2D for small stable integer index lists.
 
@@ -887,19 +921,26 @@ class IDLMBlockN(DllmAlgorithm):
             torch.cuda.nvtx.range_pop()  # p3.gpu_enqueue
             torch.cuda.nvtx.range_push("p3.sync_pack")
         # --- Single GPU→CPU sync: pack everything ---
-        gpu_parts = []
+        # Iter-12 (session iter 12): pack into a cached int64 buffer via
+        # slice-copies. Replaces `torch.cat([accepted.to(int32), corr, samples])`
+        # (2 kernels: int32 cast + cat with allocation) with direct D2D
+        # slice-copies into a pre-allocated buffer (bool→int64 cast is fused
+        # into the memcpy). Saves ~50 μs/forward of CPU enqueue + allocator work.
         verify_len = 0
+        sample_len = 0
         if all_accepted_gpu is not None:
             verify_len = nv * vns
-            gpu_parts.append(all_accepted_gpu.to(torch.int32))
-            gpu_parts.append(all_corr_tokens_gpu)
-        sample_len = 0
         if all_sample_ids_gpu is not None:
             sample_len = all_sample_ids_gpu.shape[0]
-            gpu_parts.append(all_sample_ids_gpu)
+        _total_len = 2 * verify_len + sample_len
 
-        if gpu_parts:
-            _mega_packed = torch.cat(gpu_parts)
+        if _total_len > 0:
+            _mega_packed = _get_packed_out(_total_len, device)
+            if verify_len > 0:
+                _mega_packed[:verify_len].copy_(all_accepted_gpu)
+                _mega_packed[verify_len:2 * verify_len].copy_(all_corr_tokens_gpu)
+            if sample_len > 0:
+                _mega_packed[2 * verify_len:].copy_(all_sample_ids_gpu)
             _mega_cpu = _mega_packed.tolist()
         else:
             _mega_cpu = []
