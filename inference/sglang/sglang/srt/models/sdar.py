@@ -10,6 +10,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.srt.compilation.piecewise_context_manager import get_pcg_capture_stream
 from sglang.srt.distributed import get_pp_group, get_tensor_model_parallel_world_size
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.communicator import LayerCommunicator, LayerScatterModes
@@ -502,6 +503,53 @@ class SDARForCausalLM(nn.Module):
 
     @torch.no_grad()
     def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: Optional[torch.Tensor] = None,
+        pp_proxy_tensors: Optional[PPProxyTensors] = None,
+    ) -> torch.Tensor:
+        # Eager-in-capture: when we're inside the PCG capture-stream context
+        # (set by PiecewiseCudaGraphRunner.capture), torch._dynamo must not
+        # trigger a recompile — the recompiler would try to re-enter the
+        # capture context and hit the "PCG capture stream is not set" assert.
+        # Route through a @torch._dynamo.disable decorator so any flavour
+        # that missed warmup falls through to eager instead of crashing.
+        if get_pcg_capture_stream() is not None:
+            return self._forward_eager(
+                input_ids,
+                positions,
+                forward_batch,
+                input_embeds,
+                pp_proxy_tensors,
+            )
+        return self._forward_impl(
+            input_ids,
+            positions,
+            forward_batch,
+            input_embeds,
+            pp_proxy_tensors,
+        )
+
+    @torch._dynamo.disable
+    def _forward_eager(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: Optional[torch.Tensor] = None,
+        pp_proxy_tensors: Optional[PPProxyTensors] = None,
+    ) -> torch.Tensor:
+        return self._forward_impl(
+            input_ids,
+            positions,
+            forward_batch,
+            input_embeds,
+            pp_proxy_tensors,
+        )
+
+    def _forward_impl(
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
