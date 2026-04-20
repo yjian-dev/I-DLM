@@ -252,6 +252,13 @@ class IDLMBlockN(DllmAlgorithm):
         )
 
         self._timing_enabled = False  # Set True for profiling (adds GPU sync overhead!)
+        # Iter-11: opt-in NVTX ranges for nsys-based bubble attribution. Unlike
+        # `_timing_enabled`, this does NOT insert `torch.cuda.synchronize()`, so
+        # it is safe to leave on in competitive runs — but keep it False by
+        # default to avoid the Python-level range_push/pop overhead (~0.5 μs
+        # each) in the bs=1 hot path. Flip to True only when profiling with
+        # `nsys profile --trace=cuda,nvtx,...`.
+        self._nvtx_enabled = False
         logger.info(
             f"[IDLMBlockN] gen_block_size={self.gen_block_size}, "
             f"block_size={self.block_size}, num_masks={self.num_masks}, "
@@ -439,6 +446,9 @@ class IDLMBlockN(DllmAlgorithm):
             return out.logits_output, [], out.can_run_graph
 
         # ── Decode (possibly mixed with inline prefill) ───────────────
+        if self._nvtx_enabled:
+            torch.cuda.nvtx.range_push("idlm.run")
+            torch.cuda.nvtx.range_push("phase1.classify")
         self._dllm_write_override.clear()
         self._kv_trim_info.clear()
         self._advance_override.clear()
@@ -522,6 +532,9 @@ class IDLMBlockN(DllmAlgorithm):
 
         if self._timing_enabled:
             _t_phase1_end = time.perf_counter()
+        if self._nvtx_enabled:
+            torch.cuda.nvtx.range_pop()  # phase1.classify
+            torch.cuda.nvtx.range_push("phase2.forward")
 
         # Phase 2: Forward (GPU async — returns before GPU finishes)
         # Set up conditional LoRA segments: base-only for verify, base+LoRA for MASK
@@ -552,6 +565,9 @@ class IDLMBlockN(DllmAlgorithm):
         if self._timing_enabled:
             torch.cuda.synchronize()  # For accurate phase timing (only when profiling)
             _t_phase2_end = time.perf_counter()
+        if self._nvtx_enabled:
+            torch.cuda.nvtx.range_pop()  # phase2.forward
+            torch.cuda.nvtx.range_push("phase3.verify_sample")
 
         # Phase 3: Batched post-forward — verify + sample + trim
         # seq_lens_cpu already computed above (combined tolist with req_pool_indices)
@@ -857,6 +873,9 @@ class IDLMBlockN(DllmAlgorithm):
 
         if self._timing_enabled:
             _t_phase3_end = time.perf_counter()
+        if self._nvtx_enabled:
+            torch.cuda.nvtx.range_pop()  # phase3.verify_sample
+            torch.cuda.nvtx.range_push("phase4.trim_assemble")
 
         # ── Step 3: Batched KV trim index lookup (decode only) ─────
         trim_counts = {}
@@ -1110,6 +1129,9 @@ class IDLMBlockN(DllmAlgorithm):
                 f"tok/fwd={tok_per_fwd:.2f}, accept={accept_rate:.1f}%{timing_str}"
             )
 
+        if self._nvtx_enabled:
+            torch.cuda.nvtx.range_pop()  # phase4.trim_assemble
+            torch.cuda.nvtx.range_pop()  # idlm.run
         return logits_output, next_token_ids_list, out.can_run_graph
 
 

@@ -516,6 +516,22 @@ class SDARForCausalLM(nn.Module):
         # capture context and hit the "PCG capture stream is not set" assert.
         # Route through a @torch._dynamo.disable decorator so any flavour
         # that missed warmup falls through to eager instead of crashing.
+        #
+        # Retention rationale (iter 10 + iter 11): `get_pcg_capture_stream()`
+        # only returns non-None when the server is launched with
+        # `--enable-piecewise-cuda-graph`, which is NOT the default and is
+        # NOT passed by any of this repo's benchmark drivers (`run_sweep.sh`,
+        # `run_sweep_tp4.sh`, `run_nsys.sh`, `tp_fib_smoke.sh`,
+        # `eval_math500.py`). So for canonical G1/G2/G3/G4 runs this branch
+        # is dead code — a single `is None` pointer check per forward with
+        # no side effects. Iter-9 empirically measured PCG on the dllm path
+        # and confirmed it is a net regression (−1..−4% absolute TP=4 tok/s
+        # at every bs except bs=4; see tp_report.md §3c). We keep the guard
+        # rather than deleting it because (a) it is zero-cost when off and
+        # (b) a future upstream fix that recovers PCG's absolute throughput
+        # would need this exact guard in place to avoid the recompile-in-
+        # capture assert. Do not remove without removing the PCG entry
+        # points in `piecewise_cuda_graph_runner.py` too.
         if get_pcg_capture_stream() is not None:
             return self._forward_eager(
                 input_ids,
