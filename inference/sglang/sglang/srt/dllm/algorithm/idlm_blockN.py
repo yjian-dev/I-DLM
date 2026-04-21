@@ -33,7 +33,9 @@ import torch.nn.functional as F
 from sglang.srt.dllm.algorithm.base import DllmAlgorithm
 
 try:
-    from sglang.srt.dllm.algorithm.fused_verify_kernel import fused_spec_verify, fused_spec_verify_from_logits
+    from sglang.srt.dllm.algorithm.fused_verify_kernel import (
+        fused_spec_verify, fused_spec_verify_from_logits, fused_draft_finalize,
+    )
     _HAS_FUSED_VERIFY = True
 except ImportError:
     _HAS_FUSED_VERIFY = False
@@ -904,11 +906,40 @@ class IDLMBlockN(DllmAlgorithm):
                     )
                     all_sample_ids_gpu[clean_indices] = clean_ids
                     if draft_indices:
-                        draft_logits = all_sample_logits[draft_indices]
-                        all_sample_ids_gpu[draft_indices] = draft_logits.argmax(dim=-1).to(clean_ids.dtype)
-                        # Store scaled logits directly (defer softmax to next step's verify)
-                        # fused_spec_verify_from_logits does softmax internally
-                        draft_probs_all = draft_logits if self.temperature == 1.0 else draft_logits / self.temperature
+                        if _HAS_FUSED_VERIFY:
+                            # Iter-19 fuse: replace [fancy index_select + argmax +
+                            # dtype cast + index_copy_ + div-by-T] (4–5 launches)
+                            # with a single Triton kernel that streams each draft
+                            # row through V once, writing scaled logits + argmax
+                            # scatter in one pass. `draft_src_rows` indexes into
+                            # the combined_logits gather (verify_count offset +
+                            # draft slot); `draft_dst_slots` scatters back into
+                            # all_sample_ids_gpu at the draft positions so the
+                            # downstream pack sees the expected layout. Both
+                            # index lists are positional and hit the
+                            # _indices_to_gpu cache at steady state.
+                            draft_src_rows = _indices_to_gpu(
+                                [verify_count + i for i in draft_indices],
+                                torch.long, device,
+                            )
+                            draft_dst_slots = _indices_to_gpu(
+                                draft_indices, torch.long, device,
+                            )
+                            draft_probs_all = torch.empty(
+                                (len(draft_indices), combined_logits.shape[1]),
+                                dtype=combined_logits.dtype, device=device,
+                            )
+                            fused_draft_finalize(
+                                combined_logits, draft_src_rows, draft_dst_slots,
+                                all_sample_ids_gpu, draft_probs_all,
+                                temperature=self.temperature,
+                            )
+                        else:
+                            draft_logits = all_sample_logits[draft_indices]
+                            all_sample_ids_gpu[draft_indices] = draft_logits.argmax(dim=-1).to(clean_ids.dtype)
+                            # Store scaled logits directly (defer softmax to next step's verify)
+                            # fused_spec_verify_from_logits does softmax internally
+                            draft_probs_all = draft_logits if self.temperature == 1.0 else draft_logits / self.temperature
                 else:
                     all_sample_ids_gpu, _ = _batched_sample(
                         all_sample_logits, self.temperature, self.top_k, self.top_p

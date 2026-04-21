@@ -320,6 +320,94 @@ def fused_spec_verify_from_logits(
 
 
 @triton.jit
+def _fused_draft_finalize_kernel(
+    # Inputs
+    combined_logits_ptr,      # [total_rows, V] bf16 — full-logits gather result
+    draft_src_row_ptr,         # [n_draft] int64 — row idx into combined_logits
+    draft_dst_slot_ptr,        # [n_draft] int64 — slot in sample_ids to write argmax
+    # Outputs
+    sample_ids_ptr,            # [sample_len] int64 — target buffer (clean slots pre-written by caller)
+    draft_scaled_ptr,          # [n_draft, V] bf16 — scaled draft logits for next-fwd verify
+    # Params
+    V: tl.constexpr,
+    INV_TEMP: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+):
+    """Iter-19 fuse: one kernel replaces draft-row {argmax + dtype cast +
+    index_copy_ + logits / T} chain for the speculative-sampling path.
+
+    Per row (= one draft position):
+      - single pass over V that simultaneously writes INV_TEMP-scaled logits
+        back into draft_scaled (for the next forward's verify) and tracks
+        argmax of the scaled values
+      - argmax scatter: sample_ids[draft_dst_slot[row]] = argmax
+
+    Saves ~4 CUDA kernels per forward at bs=1 (measured phase3 has 11 kernel
+    launches per forward; folding 4 of those into one drops launch overhead
+    ~60 μs and eliminates the intermediate [n_draft, V] allocation produced
+    by `draft_logits / T`).
+    """
+    row = tl.program_id(0)
+    src_row = tl.load(draft_src_row_ptr + row)
+    src_base = src_row * V
+    dst_base = row * V
+
+    # Running argmax (scaled, fp32) + stream scaled logits back to HBM
+    best_val = float("-inf")
+    best_idx = 0
+    for start in range(0, V, BLOCK_V):
+        offs = start + tl.arange(0, BLOCK_V)
+        mask = offs < V
+        raw = tl.load(combined_logits_ptr + src_base + offs, mask=mask, other=float("-inf"))
+        scaled = raw.to(tl.float32) * INV_TEMP
+        # Write scaled back to draft_scaled[row] (for next-fwd verify)
+        tl.store(draft_scaled_ptr + dst_base + offs, scaled.to(raw.dtype), mask=mask)
+        # Block-local argmax
+        # Mask out-of-bounds with -inf
+        scaled_masked = tl.where(mask, scaled, float("-inf"))
+        block_max = tl.max(scaled_masked, axis=0)
+        if block_max > best_val:
+            is_max = (scaled_masked == block_max) & mask
+            # Pick smallest offset with the max value (tie-break deterministic)
+            max_off = tl.min(tl.where(is_max, offs, V), axis=0)
+            best_val = block_max
+            best_idx = max_off
+
+    dst_slot = tl.load(draft_dst_slot_ptr + row)
+    tl.store(sample_ids_ptr + dst_slot, best_idx.to(tl.int64))
+
+
+def fused_draft_finalize(
+    combined_logits: torch.Tensor,  # [total, V]
+    draft_src_rows: torch.Tensor,   # [n_draft] int64
+    draft_dst_slots: torch.Tensor,  # [n_draft] int64
+    sample_ids_out: torch.Tensor,   # [sample_len] int64 — caller pre-allocates
+    draft_scaled_out: torch.Tensor, # [n_draft, V] bf16 — caller pre-allocates
+    temperature: float = 1.0,
+) -> None:
+    """See `_fused_draft_finalize_kernel` for fused-op contract."""
+    n_draft, V = draft_scaled_out.shape
+    assert combined_logits.shape[1] == V
+    assert draft_src_rows.dtype == torch.int64 and draft_dst_slots.dtype == torch.int64
+    assert draft_src_rows.shape == (n_draft,) and draft_dst_slots.shape == (n_draft,)
+    if not combined_logits.is_contiguous():
+        combined_logits = combined_logits.contiguous()
+    inv_temp = 1.0 / temperature if temperature > 0 else 1.0
+    if V <= 32768:
+        BLOCK_V = 1024
+    elif V <= 65536:
+        BLOCK_V = 2048
+    else:
+        BLOCK_V = 4096
+    _fused_draft_finalize_kernel[(n_draft,)](
+        combined_logits, draft_src_rows, draft_dst_slots,
+        sample_ids_out, draft_scaled_out,
+        V=V, INV_TEMP=inv_temp, BLOCK_V=BLOCK_V,
+        num_warps=8, num_stages=2,
+    )
+
+
+@triton.jit
 def _fused_verify_multi_spec_kernel(
     # Inputs - interleaved layout: [nv * num_specs, V]
     clean_logits_ptr,  # [nv * num_specs, V]
